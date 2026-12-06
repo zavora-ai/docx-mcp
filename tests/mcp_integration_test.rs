@@ -13,7 +13,10 @@ fn json(s: &str) -> Value {
 
 #[tokio::test]
 async fn tools_build_a_feature_rich_document() {
-    let srv = DocxServer::new();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let srv = DocxServer::with_policy(docx_mcp_server::FsPolicy::new(vec![dir
+        .path()
+        .to_path_buf()]));
 
     // create
     let r = srv
@@ -129,22 +132,219 @@ async fn tools_build_a_feature_rich_document() {
     assert_eq!(json(&r)["added"], true);
 
     // save and reopen — proves the assembled document is structurally valid
-    let out = std::env::temp_dir().join("mcp_integration_test.docx");
-    let out_s = out.to_string_lossy().to_string();
+    let out_s = "mcp_integration_test.docx".to_string();
     let r = srv
         .save_document(Parameters(SaveInput {
             document_handle: handle.clone(),
             output_path: out_s.clone(),
+            overwrite: None,
         }))
         .await;
     assert!(json(&r)["saved"].is_string(), "save failed: {r}");
+    assert!(dir.path().join(&out_s).is_file());
 
     let r = srv
         .open_document(Parameters(OpenInput { file_path: out_s }))
         .await;
     assert!(json(&r)["handle"].is_string(), "reopen failed: {r}");
+}
 
-    let _ = std::fs::remove_file(&out);
+#[tokio::test]
+async fn set_paragraph_runs_counts_tables_and_never_deletes_one() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let srv = DocxServer::with_policy(docx_mcp_server::FsPolicy::new(vec![dir
+        .path()
+        .to_path_buf()]));
+    let handle = json(
+        &srv.create_document(Parameters(CreateInput {
+            title: None,
+            format: None,
+            data: None,
+        }))
+        .await,
+    )["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Body: [table, "First" (Heading1), "Second"].
+    srv.add_table(Parameters(TableInput {
+        document_handle: handle.clone(),
+        index: 0,
+        rows: 1,
+        cols: 1,
+    }))
+    .await;
+    for (index, text, style) in [(1, "First", Some("Heading1")), (2, "Second", None)] {
+        srv.insert_paragraph(Parameters(InsertParaInput {
+            document_handle: handle.clone(),
+            index,
+            text: text.into(),
+            style: style.map(str::to_string),
+            page_break_before: None,
+        }))
+        .await;
+    }
+
+    // Position 0 is the table: refused, and the table survives.
+    let r = srv
+        .set_paragraph_runs(Parameters(ParaRunsInput {
+            document_handle: handle.clone(),
+            index: 0,
+            runs: vec![RunSpec {
+                text: "x".into(),
+                bold: None,
+                italic: None,
+                underline: None,
+                color: None,
+            }],
+        }))
+        .await;
+    assert!(json(&r)["error"].is_string(), "{r}");
+
+    // Position 1 is "First": its text changes and it stays a heading.
+    let r = srv
+        .set_paragraph_runs(Parameters(ParaRunsInput {
+            document_handle: handle.clone(),
+            index: 1,
+            runs: vec![RunSpec {
+                text: "Renamed".into(),
+                bold: Some(true),
+                italic: None,
+                underline: None,
+                color: None,
+            }],
+        }))
+        .await;
+    assert_eq!(json(&r)["updated"], true, "{r}");
+    let d = json(
+        &srv.describe_document(Parameters(HandleInput {
+            document_handle: handle.clone(),
+        }))
+        .await,
+    );
+    assert_eq!(d["tables"], 1);
+    let p = json(
+        &srv.read_paragraphs(Parameters(ReadParasInput {
+            document_handle: handle.clone(),
+            offset: None,
+            limit: None,
+        }))
+        .await,
+    );
+    assert_eq!(p["paragraphs"][0]["text"], "Renamed");
+    assert_eq!(p["paragraphs"][0]["outline_level"], "Heading1");
+    assert_eq!(p["paragraphs"][1]["text"], "Second");
+}
+
+#[tokio::test]
+async fn file_tools_stay_inside_the_allowed_directories() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let outside = tempfile::tempdir().expect("temp dir");
+    std::fs::write(outside.path().join("secret.png"), b"\x89PNG secret").unwrap();
+    let srv = DocxServer::with_policy(docx_mcp_server::FsPolicy::new(vec![root
+        .path()
+        .to_path_buf()]));
+    let handle = json(
+        &srv.create_document(Parameters(CreateInput {
+            title: None,
+            format: None,
+            data: None,
+        }))
+        .await,
+    )["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let secret = outside.path().join("secret.png").display().to_string();
+
+    // Reading a file outside the roots into the document is refused, so it
+    // cannot be exfiltrated through image_bytes.
+    let r = srv
+        .add_image(Parameters(ImageInput {
+            document_handle: handle.clone(),
+            image_path: secret.clone(),
+            width: None,
+            height: None,
+            rotation: None,
+            flip_h: None,
+            flip_v: None,
+            crop: None,
+            border_color: None,
+            border_width: None,
+            shadow_color: None,
+            alt_text: None,
+        }))
+        .await;
+    assert!(
+        json(&r)["error"].as_str().unwrap().contains("outside"),
+        "{r}"
+    );
+    let r = srv
+        .open_document(Parameters(OpenInput {
+            file_path: secret.clone(),
+        }))
+        .await;
+    assert!(json(&r)["error"].is_string(), "{r}");
+    let r = srv
+        .create_document(Parameters(CreateInput {
+            title: None,
+            format: Some("business:invoice".into()),
+            data: Some(serde_json::json!({"logo": secret})),
+        }))
+        .await;
+    assert!(json(&r)["error"].as_str().unwrap().contains("logo"), "{r}");
+
+    // Writing outside is refused, and so is replacing a file the server did not write.
+    let r = srv
+        .save_pdf(Parameters(SavePdfInput {
+            document_handle: handle.clone(),
+            output_path: outside.path().join("x.pdf").display().to_string(),
+            overwrite: Some(true),
+        }))
+        .await;
+    assert!(json(&r)["error"].is_string(), "{r}");
+    std::fs::write(root.path().join("existing.docx"), b"theirs").unwrap();
+    let r = srv
+        .save_document(Parameters(SaveInput {
+            document_handle: handle.clone(),
+            output_path: "existing.docx".into(),
+            overwrite: None,
+        }))
+        .await;
+    assert!(
+        json(&r)["error"].as_str().unwrap().contains("overwrite"),
+        "{r}"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("existing.docx")).unwrap(),
+        b"theirs"
+    );
+}
+
+#[tokio::test]
+async fn the_open_document_limit_holds() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut policy = docx_mcp_server::FsPolicy::new(vec![dir.path().to_path_buf()]);
+    policy.max_documents = 2;
+    let srv = DocxServer::with_policy(policy);
+    let create = || {
+        srv.create_document(Parameters(CreateInput {
+            title: None,
+            format: None,
+            data: None,
+        }))
+    };
+    let first = json(&create().await)["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(json(&create().await)["handle"].is_string());
+    assert!(json(&create().await)["error"].is_string());
+    srv.close_document(Parameters(HandleInput {
+        document_handle: first,
+    }))
+    .await;
+    assert!(json(&create().await)["handle"].is_string());
 }
 
 #[tokio::test]
