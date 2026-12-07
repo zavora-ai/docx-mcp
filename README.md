@@ -16,11 +16,14 @@ cargo install docx-mcp-server
 ## Configure
 
 The server speaks MCP over stdio. It reads and writes files only inside its
-allowed directories, which default to the directory it is started in.
+allowed directories, which default to the directory it is started in. Some
+desktop hosts start servers from the file-system root; started there without
+`DOCX_MCP_ROOTS`, the server refuses every file path until the variable names
+a directory.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `DOCX_MCP_ROOTS` | the working directory | Directories the server may read and write, separated like `PATH` (`:` on Unix, `;` on Windows). A relative tool path resolves against the first. |
+| `DOCX_MCP_ROOTS` | the working directory, unless it is the file-system root | Directories the server may read and write, separated like `PATH` (`:` on Unix, `;` on Windows). A relative tool path resolves against the first. |
 | `DOCX_MCP_MAX_FILE_BYTES` | `268435456` (256 MiB) | Largest file a tool may read: a .docx, an image, a font, a logo. |
 | `DOCX_MCP_MAX_DOCUMENTS` | `64` | Most documents open at once. |
 | `RUST_LOG` | `warn` | Log filter; logs go to stderr, never stdout. |
@@ -135,6 +138,10 @@ together; `describe_document`'s `content_elements` is the end, and an index
 past it appends. `read_paragraph`, `set_paragraph_style`,
 `set_paragraph_format` and every `paragraph_index` count paragraphs only.
 
+**Pages as images.** `render_page` writes the PNG to `output_path`, or, when
+`output_path` is left out, returns it as an image content block beside a short
+JSON summary, so the agent can look at the page.
+
 ## Resources
 
 | URI | Content |
@@ -155,11 +162,12 @@ Open documents are reached through the templates rather than listed, so
   be read into a document (and so cannot be read back out through
   `image_bytes`), and nothing is written outside.
 - **Overwrite protection.** `save_document`, `save_pdf` and `render_page` may
-  replace a file the server opened or wrote itself. Replacing any other
-  existing file needs the user's confirmation on hosts that support MCP
-  elicitation (protocol 2026-07-28), and `overwrite: true` on others. Outputs
-  must carry their extension (`.docx`, `.pdf`, `.png`) and are written through
-  a temporary file and a rename, so a failed write leaves no partial file.
+  replace the file a document handle opened or last wrote. Any other existing
+  file is replaced only with `overwrite: true`; without it the call fails and
+  names the file. Results report `replaced_existing`. The rule is the same on
+  every client: the server sends no elicitation request. Outputs must carry
+  their extension (`.docx`, `.pdf`, `.png`) and are written through a
+  temporary file and a rename, so a failed write leaves no partial file.
 - **Hostile documents.** Opening reads at most `DOCX_MCP_MAX_FILE_BYTES` and
   inflates within the engine's ZIP limits, so a ZIP bomb is refused. The
   engine never expands DTD entities and never fetches external relationships
@@ -168,6 +176,24 @@ Open documents are reached through the templates rather than listed, so
 - **Bounded state.** Handles are random UUIDs; at most
   `DOCX_MCP_MAX_DOCUMENTS` are open; tables are capped at 50 000 cells and
   renders at 600 dpi and 100 megapixels.
+
+## Limitations
+
+What the server and its engine do not do, so an agent can plan around it:
+
+| Area | Limitation |
+|------|------------|
+| PDF and PNG output | Charts, equations, shapes, text boxes and content controls are saved in the .docx but not drawn. Comments are not drawn. Endnotes are drawn at the foot of the page that refers to them, and an endnote numbered like a footnote on the same page shows the footnote's text |
+| Fields | `PAGE`, `NUMPAGES`, the table of contents and its page references are filled in from the server's layout. Other fields (`DATE`, `REF`, form-field results) keep the text they were written with until Word updates them; read tools show that text only after a save and reopen |
+| Read-backs before a save | Equations, charts, shapes, text boxes and content controls are counted as paragraphs, and charts and shapes reach the accessibility audit, only after the document is saved and reopened, so paragraph indices can move by that number on reopen |
+| Table of contents | Entries are written once, from the layout when `add_toc` runs, and their page numbers are refreshed on save; headings added later appear only after another `add_toc` or Word's "Update Table" |
+| Notes and comments | A footnote without `add_footnote_ref`, and a comment from `add_comment` without a range, are saved but Word shows neither |
+| `merge_documents` | Headers, footers and the other document's last section settings are not copied; a comment from the other document's file keeps its text but not its formatting |
+| Images | Size is read from PNG, JPEG, GIF and BMP headers; a TIFF is placed at 4 x 3 in unless both `width` and `height` are given |
+| Opened files | A document opened from disk keeps its own Word compatibility setting, so an old file still opens in Compatibility Mode |
+| Errors | Error results are text with guidance, without a machine-readable category |
+| Drop caps | `to_plain_text` puts a drop-capped first letter on its own line |
+| Tracked changes | `add_tracked_insert` and `add_tracked_delete` date every change 2026-01-01, and changes in two paragraphs can share an id; Word opens such files without complaint |
 
 ## Architecture
 
@@ -186,8 +212,10 @@ Agent: list_templates()
 Agent: create_document(format: "business:invoice", data: { company: "...", items: [...] })
   → handle: "abc-123..."
 
-Agent: render_page(document_handle: "abc-123", page_index: 0, output_path: "preview.png")
+Agent: render_page(document_handle: "abc-123", page_index: 0)
+  → the page as a PNG image content block, for the agent to look at
 Agent: save_document(document_handle: "abc-123", output_path: "invoices/inv-2048.docx")
+  → saved, replaced_existing: false
 ```
 
 ## License
@@ -213,7 +241,7 @@ revision (stateless requests with per-request `_meta`, `server/discover`,
 | Tools with annotations, titles, output schemas, `structuredContent`, `isError` | Yes |
 | Resources and resource templates | Yes (see above) |
 | Tasks extension (`io.modelcontextprotocol/tasks`) | `render_page` and `save_pdf` run as tasks for clients that declare it |
-| Elicitation | Confirms replacing a file the server does not own, on 2026-07-28 clients that declare it |
+| Elicitation | Not used: replacing a file the handle did not open or write needs `overwrite: true` |
 | Cache hints (`ttlMs`, `cacheScope`) | Catalogs: one hour, public; document reads: zero, private |
 | Server identity and instructions | `serverInfo` with name, version, title, description and website; usage instructions |
 | Prompts, completions, subscriptions | Not offered |

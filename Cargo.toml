@@ -14,7 +14,7 @@ exclude = [".cargo/"]
 
 [dependencies]
 # Default features are off to leave out chrono, which is unmaintained (RUSTSEC-2026-0543).
-rmcp = { version = "3.12.1", default-features = false, features = ["base64", "server", "transport-io", "macros", "request-state"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "server", "transport-io", "macros"] }
 zavora-docx = "0.2.0"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -30,11 +30,6 @@ base64 = "0.23"
 [dev-dependencies]
 rmcp = { version = "3.12.1", default-features = false, features = ["client", "transport-child-process"] }
 tempfile = "3"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [workspace]
-
-# PRE-PUBLISH: remove this section before `cargo publish`. It builds against the
-# unreleased zavora-docx 0.2.0 checked out beside this repository; publish
-# zavora-docx 0.2.0 to crates.io first, then delete these lines.
-[patch.crates-io]
-zavora-docx = { path = "../zavora-docx/crates/zavora-docx" }

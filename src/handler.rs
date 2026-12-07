@@ -1,28 +1,22 @@
-//! The MCP protocol surface: server identity, tools, resources, tasks, and
-//! confirmation before a file the server does not own is replaced.
+//! The MCP protocol surface: server identity, tools, resources and tasks.
 
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-    ContentBlock, CreateTaskResult, ElicitRequest, ElicitRequestParams, ElicitationSchema,
-    GetTaskParams, GetTaskResult, Implementation, InputRequest, InputRequests, InputRequiredResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    RequestStateCodec, Resource, ResourceContents, ResourceTemplate, SealOptions,
+    CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, ContentBlock,
+    CreateTaskResult, GetTaskParams, GetTaskResult, Implementation, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
     ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::task_manager::{TaskExit, TaskOptions};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::catalog::{self, UNSTRUCTURED_TOOLS};
-use crate::policy::OutputKind;
 use crate::DocxServer;
 
 /// How long clients may cache the tool, resource and template lists, which
@@ -30,8 +24,6 @@ use crate::DocxServer;
 const CATALOG_TTL_MS: u64 = 60 * 60 * 1000;
 /// How long a finished task's result stays available.
 const TASK_TTL_MS: u64 = 15 * 60 * 1000;
-/// The input request id of an overwrite confirmation.
-const CONFIRM_OVERWRITE: &str = "confirm_overwrite";
 
 const INSTRUCTIONS: &str = "\
 Word (.docx) documents held in memory and addressed by handle. Start with create_document \
@@ -47,9 +39,10 @@ read_paragraph, set_paragraph_style, set_paragraph_format and every `paragraph_i
 paragraphs only.
 
 Files: paths are confined to the server's allowed directories (DOCX_MCP_ROOTS, default the \
-working directory); a relative path resolves against the first. Replacing an existing file the \
-server did not open or write needs overwrite: true, or the user's confirmation on clients that \
-support elicitation.
+working directory unless that is the file-system root); a relative path resolves against the \
+first. A document may replace the file it was opened from or last wrote; replacing any other \
+existing file needs overwrite: true. save_document, save_pdf and render_page report \
+replaced_existing.
 
 Read-only views of an open document are resources: docx://documents/{handle} (summary), \
 docx://documents/{handle}/text, /markdown and /outline; docx://templates is the template catalog.";
@@ -57,28 +50,6 @@ docx://documents/{handle}/text, /markdown and /outline; docx://templates is the 
 fn router() -> &'static ToolRouter<DocxServer> {
     static ROUTER: OnceLock<ToolRouter<DocxServer>> = OnceLock::new();
     ROUTER.get_or_init(DocxServer::tool_router)
-}
-
-/// Seals overwrite confirmations so a client cannot forge one. The key lives
-/// only as long as the process, which is as long as any confirmation may.
-fn confirmation_codec() -> &'static RequestStateCodec {
-    static CODEC: OnceLock<RequestStateCodec> = OnceLock::new();
-    CODEC.get_or_init(|| {
-        let key = [
-            *uuid::Uuid::new_v4().as_bytes(),
-            *uuid::Uuid::new_v4().as_bytes(),
-        ]
-        .concat();
-        RequestStateCodec::try_new(key).expect("a 32-byte key meets the minimum length")
-    })
-}
-
-/// What a sealed overwrite confirmation is bound to.
-#[derive(Debug, Serialize, Deserialize)]
-struct OverwriteConfirmation {
-    tool: String,
-    document_handle: String,
-    path: String,
 }
 
 /// Turn a tool's JSON text into an MCP result: an object with an `error` key
@@ -111,126 +82,7 @@ pub(crate) fn normalize(name: &str, response: CallToolResponse) -> CallToolRespo
     CallToolResponse::Complete(result)
 }
 
-/// Whether the client takes multi-round-trip input requests with form elicitation.
-fn can_confirm(context: &RequestContext<RoleServer>) -> bool {
-    let current = context
-        .protocol_version()
-        .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
-    let elicits_forms = context
-        .client_capabilities()
-        .and_then(|caps| caps.elicitation)
-        .is_some_and(|e| e.form.is_some() || e.url.is_none());
-    current && elicits_forms
-}
-
 impl DocxServer {
-    /// Ask the user before a write replaces a file this server does not own.
-    ///
-    /// Returns the `input_required` response for the first round. On the retry,
-    /// a sealed, accepted confirmation sets `overwrite` on the call; a declined
-    /// one ends it. Clients that cannot elicit fall through to the tool, which
-    /// requires `overwrite: true`.
-    async fn confirm_overwrite(
-        &self,
-        request: &mut CallToolRequestParams,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<Option<CallToolResponse>, ErrorData> {
-        let kind = match request.name.as_ref() {
-            "save_document" => OutputKind::Docx,
-            "save_pdf" => OutputKind::Pdf,
-            "render_page" => OutputKind::Png,
-            _ => return Ok(None),
-        };
-        let Some(arguments) = request.arguments.as_ref() else {
-            return Ok(None);
-        };
-        let text = |key: &str| {
-            arguments
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let (Some(output_path), Some(handle)) = (text("output_path"), text("document_handle"))
-        else {
-            return Ok(None);
-        };
-        // A path the policy refuses is reported by the tool itself.
-        let Ok(target) = self.policy.resolve_output(&output_path, kind) else {
-            return Ok(None);
-        };
-        if !target.exists() || self.store().lock().await.is_own(&target) || !can_confirm(context) {
-            return Ok(None);
-        }
-
-        let confirmation = OverwriteConfirmation {
-            tool: request.name.to_string(),
-            document_handle: handle,
-            path: target.display().to_string(),
-        };
-        let binding = serde_json::to_vec(&confirmation)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
-        if let Some(sealed) = request.request_state.as_deref() {
-            confirmation_codec()
-                .open_json_with::<OverwriteConfirmation>(sealed, &binding)
-                .map_err(|e| {
-                    ErrorData::invalid_params(
-                        format!("the overwrite confirmation does not match this call: {e}"),
-                        None,
-                    )
-                })?;
-            let accepted = request
-                .input_responses
-                .as_ref()
-                .and_then(|responses| responses.get(CONFIRM_OVERWRITE))
-                .and_then(|response| response.get("action"))
-                .and_then(Value::as_str)
-                == Some("accept");
-            if !accepted {
-                return Ok(Some(
-                    CallToolResult::error(vec![ContentBlock::text(format!(
-                        "The user did not allow replacing '{}'. Choose another output_path.",
-                        confirmation.path
-                    ))])
-                    .into(),
-                ));
-            }
-            if let Some(arguments) = request.arguments.as_mut() {
-                arguments.insert("overwrite".to_string(), Value::Bool(true));
-            }
-            return Ok(None);
-        }
-
-        let sealed = confirmation_codec()
-            .seal_json_with(
-                &confirmation,
-                &SealOptions::new()
-                    .associated_data(&binding)
-                    .ttl(Duration::from_secs(300)),
-            )
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let requested_schema: ElicitationSchema =
-            serde_json::from_value(json!({"type": "object", "properties": {}}))
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let mut input_requests = InputRequests::new();
-        input_requests.insert(
-            CONFIRM_OVERWRITE.to_string(),
-            InputRequest::Elicitation(ElicitRequest::new(
-                ElicitRequestParams::FormElicitationParams {
-                    meta: None,
-                    message: format!(
-                        "Replace the existing file '{}'? This server did not create it.",
-                        confirmation.path
-                    ),
-                    requested_schema,
-                },
-            )),
-        );
-        Ok(Some(
-            InputRequiredResult::new(Some(input_requests), Some(sealed)).into(),
-        ))
-    }
-
     async fn read_document_resource(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         let not_found = || {
             ErrorData::resource_not_found(
@@ -267,15 +119,12 @@ impl DocxServer {
             "markdown" => {
                 ResourceContents::text(doc.to_markdown(), uri).with_mime_type("text/markdown")
             }
-            "outline" => {
-                let outline: Vec<Value> = doc
-                    .document_outline()
-                    .iter()
-                    .map(|node| json!({"level": node.level, "text": node.text}))
-                    .collect();
-                ResourceContents::text(json!({"outline": outline}).to_string(), uri)
-                    .with_mime_type("application/json")
-            }
+            "outline" => ResourceContents::text(
+                json!({"outline": crate::server::outline_json(&doc.document_outline())})
+                    .to_string(),
+                uri,
+            )
+            .with_mime_type("application/json"),
             _ => return Err(not_found()),
         };
         // An open document changes with every edit, so a read is never fresh.
@@ -324,12 +173,9 @@ impl ServerHandler for DocxServer {
 
     async fn call_tool(
         &self,
-        mut request: CallToolRequestParams,
+        request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if let Some(response) = self.confirm_overwrite(&mut request, &context).await? {
-            return Ok(response);
-        }
         let name = request.name.to_string();
         let as_task = catalog::TASK_TOOLS.contains(&name.as_str())
             && context
@@ -449,7 +295,7 @@ impl ServerHandler for DocxServer {
                 "/outline",
                 "document-outline",
                 "Document outline",
-                "The open document's headings with their levels.",
+                "The open document's headings as a tree: each has its level, text and children.",
                 "application/json",
             ),
         ])
@@ -482,6 +328,7 @@ impl ServerHandler for DocxServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::model::CallToolResult;
 
     fn text_result(text: &str) -> CallToolResponse {
         CallToolResult::success(vec![ContentBlock::text(text)]).into()

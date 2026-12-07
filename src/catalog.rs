@@ -197,7 +197,8 @@ fn output_schema_of(name: &str) -> Value {
             "saved": {"type": "string", "description": "The output_path as given."},
             "rendered": {"type": "string", "description": "The output_path as given."},
             "path": {"type": "string", "description": "The resolved file that was written."},
-            "bytes": {"type": "integer", "minimum": 0}
+            "bytes": {"type": "integer", "minimum": 0},
+            "replaced_existing": {"type": "boolean", "description": "Whether an existing file was replaced."}
         },
         "required": ["path", "bytes"]
     });
@@ -212,7 +213,19 @@ fn output_schema_of(name: &str) -> Value {
     });
     match name {
         "create_document" | "create_novel" | "open_document" => handle,
-        "save_document" | "save_pdf" | "render_page" => saved,
+        "save_document" | "save_pdf" => saved,
+        "render_page" => json!({
+            "type": "object",
+            "properties": {
+                "rendered": {"type": "string", "description": "The output_path as given."},
+                "path": {"type": "string", "description": "The resolved file that was written; absent when the image is returned instead."},
+                "bytes": {"type": "integer", "minimum": 0},
+                "replaced_existing": {"type": "boolean"},
+                "page_index": {"type": "integer", "minimum": 0},
+                "mime_type": {"type": "string", "description": "Set when the image is returned in the result."}
+            },
+            "required": ["bytes"]
+        }),
         "describe_document" => json!({
             "type": "object",
             "properties": {

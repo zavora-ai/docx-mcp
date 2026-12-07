@@ -92,10 +92,27 @@ impl FsPolicy {
 
     /// The policy configured by the environment: [`ROOTS_ENV`] (default: the
     /// current directory), [`MAX_FILE_BYTES_ENV`] and [`MAX_DOCUMENTS_ENV`].
+    ///
+    /// A current directory that is the file-system root is not used: a client that launches
+    /// the server from `/` would otherwise expose every file. File access then stays disabled
+    /// until [`ROOTS_ENV`] names a directory.
     pub fn from_env() -> Self {
         let roots = match std::env::var_os(ROOTS_ENV) {
             Some(value) if !value.is_empty() => std::env::split_paths(&value).collect(),
-            _ => std::env::current_dir().into_iter().collect(),
+            _ => match std::env::current_dir() {
+                Ok(cwd) if cwd.parent().is_some() => vec![cwd],
+                Ok(_) => {
+                    tracing::warn!(
+                        "the working directory is the file-system root; file access is disabled \
+                         until {ROOTS_ENV} names a directory"
+                    );
+                    Vec::new()
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "no working directory; file access is disabled");
+                    Vec::new()
+                }
+            },
         };
         let mut policy = FsPolicy::new(roots);
         if let Some(bytes) = env_number(MAX_FILE_BYTES_ENV) {
@@ -220,7 +237,11 @@ impl FsPolicy {
             return Err("the path is empty".to_string());
         }
         let first = self.roots.first().ok_or_else(|| {
-            format!("file access is disabled: no usable directory is configured in {ROOTS_ENV}")
+            format!(
+                "file access is disabled: no usable directory is configured. Set {ROOTS_ENV} to \
+                 the directories to use; the working directory is the default only when it is \
+                 not the file-system root"
+            )
         })?;
         let raw = Path::new(path);
         // `..` is resolved by canonicalization against the real file system, so
