@@ -1,18 +1,18 @@
 use docx_mcp_server::DocxServer;
 use rmcp::{
     model::{
-        CacheScope, CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientInfo,
+        CacheScope, CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig,
         GetTaskParams, Implementation, ProtocolVersion, TaskPayload,
     },
-    ClientHandler, ServiceExt,
+    ClientHandler, ClientLifecycleMode, ClientServiceExt, ServiceExt,
 };
 
 #[derive(Clone)]
 struct LegacyClient;
 
 impl ClientHandler for LegacyClient {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::new(
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("docx-legacy-test", "1"),
         );
@@ -25,8 +25,8 @@ impl ClientHandler for LegacyClient {
 struct CurrentClient;
 
 impl ClientHandler for CurrentClient {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::new(
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::new(
             ClientCapabilities::builder().enable_tasks().build(),
             Implementation::new("docx-current-test", "1"),
         );
@@ -67,7 +67,15 @@ async fn current_protocol_advertises_tasks_and_cache_hints() {
             .unwrap();
     });
 
-    let client = CurrentClient.serve(client_transport).await.unwrap();
+    let client = CurrentClient
+        .serve_with_lifecycle(
+            client_transport,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
     assert!(client
         .peer_info()
         .expect("server peer info")
@@ -75,16 +83,16 @@ async fn current_protocol_advertises_tasks_and_cache_hints() {
         .supports_tasks());
     let tools = client.list_tools(None).await.unwrap();
     assert_eq!(tools.tools.len(), 88);
-    assert_eq!(tools.ttl_ms, Some(60_000));
+    assert_eq!(tools.ttl_ms, Some(3_600_000));
     assert_eq!(tools.cache_scope, Some(CacheScope::Public));
 
     let response = client
         .call_tool_once(
-            CallToolRequestParams::new("insert_run").with_arguments(
+            CallToolRequestParams::new("render_page").with_arguments(
                 serde_json::json!({
                     "document_handle": "missing",
-                    "paragraph_index": 0,
-                    "text": "task smoke test"
+                    "page_index": 0,
+                    "output_path": "never-written.png"
                 })
                 .as_object()
                 .unwrap()

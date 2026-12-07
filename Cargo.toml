@@ -1,6 +1,6 @@
 [package]
 name = "docx-mcp-server"
-version = "2.2.1"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.94.1"
 description = "DOCX MCP Server — 88 tools for creating, reading, editing, and converting Word documents, with PDF export, KDP book layouts, and parameterized business templates"
@@ -13,9 +13,9 @@ readme = "README.md"
 exclude = [".cargo/"]
 
 [dependencies]
-rmcp = { version = "3.1.2", features = ["server", "transport-io", "macros"] }
-adk-mcp-sdk = { version = "0.2.0", git = "https://github.com/zavora-ai/adk-mcp-sdk.git", rev = "4dac4301441a8a51a042fd66cc1798f0ec3e3f55" }
-zavora-docx = "0.1.4"
+# Default features are off to leave out chrono, which is unmaintained (RUSTSEC-2026-0543).
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "server", "transport-io", "macros", "request-state"] }
+zavora-docx = "0.2.0"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,6 +25,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
-base64 = "0.22"
+base64 = "0.23"
+
+[dev-dependencies]
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "transport-child-process"] }
+tempfile = "3"
 
 [workspace]
+
+# PRE-PUBLISH: remove this section before `cargo publish`. It builds against the
+# unreleased zavora-docx 0.2.0 checked out beside this repository; publish
+# zavora-docx 0.2.0 to crates.io first, then delete these lines.
+[patch.crates-io]
+zavora-docx = { path = "../zavora-docx/crates/zavora-docx" }

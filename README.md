@@ -15,15 +15,58 @@ cargo install docx-mcp-server
 
 ## Configure
 
+The server speaks MCP over stdio. It reads and writes files only inside its
+allowed directories, which default to the directory it is started in.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `DOCX_MCP_ROOTS` | the working directory | Directories the server may read and write, separated like `PATH` (`:` on Unix, `;` on Windows). A relative tool path resolves against the first. |
+| `DOCX_MCP_MAX_FILE_BYTES` | `268435456` (256 MiB) | Largest file a tool may read: a .docx, an image, a font, a logo. |
+| `DOCX_MCP_MAX_DOCUMENTS` | `64` | Most documents open at once. |
+| `RUST_LOG` | `warn` | Log filter; logs go to stderr, never stdout. |
+
+### Hosts that read an `mcpServers` file
+
 ```json
 {
   "mcpServers": {
     "docx": {
-      "command": "docx-mcp-server"
+      "command": "docx-mcp-server",
+      "env": { "DOCX_MCP_ROOTS": "/Users/me/Documents/word" }
     }
   }
 }
 ```
+
+### VS Code (`.vscode/mcp.json`)
+
+```json
+{
+  "servers": {
+    "docx": {
+      "type": "stdio",
+      "command": "docx-mcp-server",
+      "env": { "DOCX_MCP_ROOTS": "${workspaceFolder}" }
+    }
+  }
+}
+```
+
+### Embedding
+
+```rust
+use docx_mcp_server::{DocxServer, FsPolicy};
+use rmcp::{ServiceExt, transport::stdio};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let policy = FsPolicy::new(vec!["/srv/documents".into()]);
+    DocxServer::with_policy(policy).serve(stdio()).await?.waiting().await?;
+    Ok(())
+}
+```
+
+`DocxServer::new()` reads the environment variables above.
 
 ## Highlights
 
@@ -43,7 +86,7 @@ fax_cover · quote · purchase_order · receipt · flyer · contract ·
 meeting_minutes · sign_in_sheet · business_plan
 ```
 
-Every template also accepts universal styling keys: `accent` (hex brand color), `logo` (image path), `logo_align`, `logo_height`, `heading_font`, `body_font`.
+Every template also accepts universal styling keys: `accent` (hex brand color), `logo` (image path inside the allowed directories), `logo_align`, `logo_height`, `heading_font`, `body_font`.
 
 ```jsonc
 // create_document
@@ -51,7 +94,7 @@ Every template also accepts universal styling keys: `accent` (hex brand color), 
   "format": "business:invoice",
   "data": {
     "accent": "#1F6F54",
-    "logo": "/path/to/logo.png",
+    "logo": "brand/logo.png",
     "company": "Northwind Studio",
     "number": "INV-2048",
     "bill_to": "Acme Corp",
@@ -66,26 +109,72 @@ Every template also accepts universal styling keys: `accent` (hex brand color), 
 
 Call `list_templates` to discover the accepted `data_fields` and `style_params` for every format.
 
-## Tool groups
+## Tools
 
-| Group | Examples |
-|------|----------|
-| Lifecycle | `create_document`, `open_document`, `save_document`, `close_document`, `describe_document`, `list_templates` |
-| Read | `read_paragraphs`, `read_paragraph`, `read_table`, `search_text` |
-| Write | `insert_paragraph`, `replace_text`, `delete_content`, `insert_run` |
-| Format | `set_run_format`, `set_paragraph_format`, `apply_style` |
-| Tables | `add_table`, `set_table_cell`, `add_table_row`, `merge_table_cells` |
-| Media & layout | `add_image`, `add_page_background`, `add_list`, `add_section_break`, `set_header_footer` |
-| Rich content | `add_equation`, `add_chart`, `add_shape`, `add_content_control`, `embed_font`, `add_building_block`, `add_custom_xml` |
-| Export | `to_plain_text`, `to_markdown`, `to_html`, `save_pdf`, `render_page` |
+Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`,
+`idempotentHint`, `openWorldHint: false`) and a title. Successful results are
+returned as JSON text and as `structuredContent`; failures are `isError`
+results whose text says what to change. The read tools below and the
+lifecycle tools also declare a precise `outputSchema`; `image_bytes` and
+`layout_frames`, whose results can run to megabytes, return text only.
 
-The authoritative tool list with risk classes lives in [`mcp-server.toml`](mcp-server.toml).
+| Effect | Annotations | Tools |
+|--------|-------------|-------|
+| Read | read-only | `audit_accessibility`, `describe_document`, `document_outline`, `editable_html`, `get_metadata`, `image_bytes`, `layout_frames`, `list_templates`, `list_tracked_changes`, `page_layout`, `read_paragraph`, `read_paragraphs`, `read_table`, `search_text`, `to_html`, `to_markdown`, `to_plain_text` |
+| Create a handle | additive | `create_document`, `create_novel`, `open_document` |
+| Add content | additive, not idempotent | `add_bookmark`, `add_building_block`, `add_chart`, `add_comment`, `add_comment_range`, `add_content_control`, `add_custom_list`, `add_custom_xml`, `add_equation`, `add_field`, `add_footnote`, `add_footnote_ref`, `add_form_checkbox`, `add_form_dropdown`, `add_form_text_field`, `add_hyperlink`, `add_image`, `add_list`, `add_page_background`, `add_section_break`, `add_shape`, `add_table`, `add_table_row`, `add_text_box`, `add_text_effect`, `add_theme_colored_text`, `add_toc`, `add_tracked_delete`, `add_tracked_insert`, `cross_reference`, `embed_font`, `insert_callout`, `insert_chapter_opening`, `insert_code_block`, `insert_paragraph`, `insert_run`, `insert_scene_break`, `insert_table_with_data`, `merge_documents`, `reply_to_comment` |
+| Set a property | idempotent | `format_table`, `format_table_cell`, `merge_table_cells`, `protect_document`, `resolve_comment`, `set_document_settings`, `set_drop_cap`, `set_line_numbering`, `set_metadata`, `set_page_layout`, `set_paragraph_format`, `set_paragraph_style`, `set_theme`, `set_watermark`, `style_table_banded`, `unprotect_document` |
+| Replace content | destructive, idempotent | `close_document`, `resolve_tracked_changes`, `set_header_footer`, `set_paragraph_runs`, `set_table_cell`, `update_paragraph_text` |
+| Remove or rewrite | destructive | `delete_content`, `replace_regex`, `replace_text` |
+| Write to disk | destructive, idempotent | `render_page`, `save_document`, `save_pdf` |
+
+**Positions.** `index` on the insert tools, `add_table`, `add_toc`,
+`add_section_break`, `add_page_background`, `delete_content`,
+`update_paragraph_text` and `set_paragraph_runs` counts paragraphs and tables
+together; `describe_document`'s `content_elements` is the end, and an index
+past it appends. `read_paragraph`, `set_paragraph_style`,
+`set_paragraph_format` and every `paragraph_index` count paragraphs only.
+
+## Resources
+
+| URI | Content |
+|-----|---------|
+| `docx://templates` | The business template catalog, as `list_templates` returns it |
+| `docx://documents/{handle}` | Counts, title, author and source path of an open document |
+| `docx://documents/{handle}/text` | The document as plain text |
+| `docx://documents/{handle}/markdown` | The document as Markdown |
+| `docx://documents/{handle}/outline` | The document's headings |
+
+Open documents are reached through the templates rather than listed, so
+`resources/list` does not change as a side effect of other calls.
+
+## Security
+
+- **Path confinement.** Every path is canonicalized, with symbolic links and
+  `..` resolved, and must land inside `DOCX_MCP_ROOTS`. A file outside cannot
+  be read into a document (and so cannot be read back out through
+  `image_bytes`), and nothing is written outside.
+- **Overwrite protection.** `save_document`, `save_pdf` and `render_page` may
+  replace a file the server opened or wrote itself. Replacing any other
+  existing file needs the user's confirmation on hosts that support MCP
+  elicitation (protocol 2026-07-28), and `overwrite: true` on others. Outputs
+  must carry their extension (`.docx`, `.pdf`, `.png`) and are written through
+  a temporary file and a rename, so a failed write leaves no partial file.
+- **Hostile documents.** Opening reads at most `DOCX_MCP_MAX_FILE_BYTES` and
+  inflates within the engine's ZIP limits, so a ZIP bomb is refused. The
+  engine never expands DTD entities and never fetches external relationships
+  (remote templates, linked images). Generated HTML drops `javascript:`-style
+  links and escapes every style value.
+- **Bounded state.** Handles are random UUIDs; at most
+  `DOCX_MCP_MAX_DOCUMENTS` are open; tables are capped at 50 000 cells and
+  renders at 600 dpi and 100 megapixels.
 
 ## Architecture
 
-- **In-memory document store** — LRU eviction (100 docs) + TTL expiry (1 hour)
+- **In-memory document store** — documents stay open until `close_document`
+  or until the server exits, up to `DOCX_MCP_MAX_DOCUMENTS`
 - **UUID handles** — documents referenced by handle, not file path
-- **Pure Rust** — built on [`zavora-docx` 0.1.4](https://crates.io/crates/zavora-docx/0.1.4) for OOXML, layout, and PDF/PNG/HTML/Markdown rendering
+- **Pure Rust** — built on [`zavora-docx` 0.2](https://crates.io/crates/zavora-docx) for OOXML, layout, and PDF/PNG/HTML/Markdown rendering
 - **No system deps** — no LibreOffice, no Microsoft Office
 
 ## Example workflow
@@ -97,8 +186,8 @@ Agent: list_templates()
 Agent: create_document(format: "business:invoice", data: { company: "...", items: [...] })
   → handle: "abc-123..."
 
-Agent: render_page(document_handle: "abc-123", page_index: 0, output_path: "/tmp/preview.png")
-Agent: save_document(document_handle: "abc-123", output_path: "/invoices/inv-2048.docx")
+Agent: render_page(document_handle: "abc-123", page_index: 0, output_path: "preview.png")
+Agent: save_document(document_handle: "abc-123", output_path: "invoices/inv-2048.docx")
 ```
 
 ## License
@@ -111,31 +200,22 @@ Document engine: [`zavora-docx`](https://crates.io/crates/zavora-docx), itself b
 
 Part of the [ADK-Rust Enterprise](https://enterprise.adk-rust.com) MCP server ecosystem. Built with ❤️ by [Zavora AI](https://zavora.ai)
 
-## rmcp and MCP compatibility
+## MCP protocol and capabilities
 
-This server is built with [`rmcp` 3.1.2](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.1.2) and requires Rust 1.94.1 or newer. The rmcp 3 rollout retains legacy MCP initialization compatibility and targets MCP protocol revisions `2025-11-25` and `2026-07-28`.
+Built with [`rmcp` 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.12.1)
+on Rust 1.94.1 or newer. The server implements MCP **2026-07-28**, the current
+revision (stateless requests with per-request `_meta`, `server/discover`,
+`resultType`, cache hints, multi-round-trip input requests), and keeps the
+`initialize` handshake for clients on 2025-11-25 and earlier.
 
-## MCP 2026-07-28 rollout (P4 workflow/business)
-
-This server uses `rmcp` 3.1.2 and `adk-mcp-sdk` 0.2 with a minimum supported
-Rust version of **1.94.1**. It accepts stateless MCP 2026 requests with
-per-request protocol, client identity, and capability metadata while retaining
-the legacy MCP 2025-11-25 initialize flow for ordinary tools.
-
-- **Tasks:** `insert_run`, `render_page`
-- **MRTR approvals:** None; this server exposes no manifest-classified protected operations.
-- **Discovery and routing:** rmcp serves on-demand discovery and validates the
-  per-request protocol envelope; HTTP deployments can route with `Mcp-Method`
-  and `Mcp-Name`. The packaged binary currently uses stdio.
-- **Caching:** `tools/list` returns a public `ttlMs` of 60,000 for MCP 2026;
-  rmcp omits the cache fields for legacy clients.
-- **Deprecated extensions:** this server does not add new Roots, Sampling, or
-  dynamic client-registration dependencies.
-
-Protected tools require `MCP_REQUEST_STATE_KEY` with at least 32 high-entropy
-bytes. All replicas must share that key so sealed approval state can resume on
-another instance. Approval state is bound to the client identity, tool, and
-arguments and expires after two minutes. Missing identity, invalid state,
-rejection, or legacy protocol use fails closed. Task records are process-local
-for the current stdio runtime; use a durable task store before deploying the
-server behind scale-to-zero HTTP infrastructure.
+| Capability | Status |
+|------------|--------|
+| Tools with annotations, titles, output schemas, `structuredContent`, `isError` | Yes |
+| Resources and resource templates | Yes (see above) |
+| Tasks extension (`io.modelcontextprotocol/tasks`) | `render_page` and `save_pdf` run as tasks for clients that declare it |
+| Elicitation | Confirms replacing a file the server does not own, on 2026-07-28 clients that declare it |
+| Cache hints (`ttlMs`, `cacheScope`) | Catalogs: one hour, public; document reads: zero, private |
+| Server identity and instructions | `serverInfo` with name, version, title, description and website; usage instructions |
+| Prompts, completions, subscriptions | Not offered |
+| Logging capability | Not offered (deprecated in 2026-07-28); logs go to stderr |
+| Transports | stdio |

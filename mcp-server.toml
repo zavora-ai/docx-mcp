@@ -1,6 +1,6 @@
 server_id = "docx_mcp"
 display_name = "Docx Mcp"
-version = "2.2.1"
+version = "3.0.0"
 domain = "documents"
 sdk_version = "0.2.0"
 risk_level = "high"
@@ -33,15 +33,15 @@ credential_bindings = []
 
 [[tools]]
 name = "open_document"
-description = "Open an existing .docx file from disk"
-risk_class = "file_code_write"
+description = "Open an existing .docx file from disk and return a handle for the other tools. The path must be inside the server's allowed directories; the file must fit its size limits."
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "save_document"
-description = "Save document to disk as .docx"
-risk_class = "read_only"
+description = "Save the document to disk as .docx. Saving over the file it was opened from, or one this server wrote, is allowed; replacing any other existing file needs overwrite: true."
+risk_class = "file_code_write"
 requires_approval = false
 credential_bindings = []
 
@@ -62,21 +62,21 @@ credential_bindings = []
 [[tools]]
 name = "insert_paragraph"
 description = "Insert a paragraph with optional style and page break. Styles: Heading1, Heading2, Heading3, BodyText, BodyTextIndent, ChapterNum, TitlePage, Subtitle, Author, Copyright"
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "insert_code_block"
 description = "Insert a syntax-highlighted code block with gray background (Courier New 9pt). Supports 'rust' highlighting."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "insert_callout"
 description = "Insert a callout box with colored background and border (tip=green, warning=orange, note=blue)"
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -96,8 +96,8 @@ credential_bindings = []
 
 [[tools]]
 name = "add_image"
-description = "Add an image from file path"
-risk_class = "file_code_write"
+description = "Add an image from a file inside the server's allowed directories (PNG, JPEG, GIF, BMP or TIFF)."
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -124,7 +124,7 @@ credential_bindings = []
 
 [[tools]]
 name = "add_equation"
-description = "Add a block-level mathematical equation from a LaTeX-subset string. Supports \\frac{}{}, ^ and _ (superscript/subscript), \\sqrt{} and \\sqrt[n]{}, \\sum/\\int/\\prod with _/^ limits, \\left(...\\right), functions (\\sin, \\cos, \\log, \\ln, \\lim), Greek letters (\\alpha, \\beta, \\pi, ...), and operators (\\cdot, \\ imes, \\pm, \\leq, \\geq, \\infty, \\ o). Renders as a real editable Word equation (OMML)."
+description = "Add a block-level mathematical equation from a LaTeX-subset string. Supports \\frac{}{}, ^ and _ (superscript/subscript), \\sqrt{} and \\sqrt[n]{}, \\sum/\\int/\\prod with _/^ limits, \\left(...\\right), functions (\\sin, \\cos, \\log, \\ln, \\lim), Greek letters (\\alpha, \\beta, \\pi, ...), and operators (\\cdot, \\times, \\pm, \\leq, \\geq, \\infty, \\to). Renders as a real editable Word equation (OMML)."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
@@ -160,14 +160,14 @@ credential_bindings = []
 [[tools]]
 name = "insert_scene_break"
 description = "Insert a scene break (for novels). style: 'asterisks', 'diamond', or 'blank'"
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "insert_chapter_opening"
 description = "Insert a best-seller chapter opening: a drop-cap initial letter with the first few words in small caps, then the body text. Use for the FIRST paragraph of each chapter (after the Heading1 chapter title). Pass the whole first paragraph as text."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -229,8 +229,8 @@ credential_bindings = []
 
 [[tools]]
 name = "save_pdf"
-description = "Export document as PDF. Saves to the given file path."
-risk_class = "read_only"
+description = "Export the document as PDF to a .pdf path inside the server's allowed directories. Replacing an existing file this server did not write needs overwrite: true."
+risk_class = "file_code_write"
 requires_approval = false
 credential_bindings = []
 
@@ -265,7 +265,7 @@ credential_bindings = []
 [[tools]]
 name = "replace_text"
 description = "Find and replace text across all paragraphs. Returns count of replacements made."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -293,7 +293,7 @@ credential_bindings = []
 [[tools]]
 name = "insert_run"
 description = "Add a formatted text run to a paragraph. Supports bold, italic, underline, font, size, color."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -328,14 +328,14 @@ credential_bindings = []
 [[tools]]
 name = "insert_table_with_data"
 description = "Insert a table with headers and pre-populated row data. This is the recommended way to create tables with content."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "merge_table_cells"
 description = "Merge table cells. direction: 'horizontal' (grid_span across columns) or 'vertical' (v_merge across rows). span = number of cells to merge."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -363,7 +363,7 @@ credential_bindings = []
 [[tools]]
 name = "embed_font"
 description = "Embed a font file (.ttf/.otf) in the document so it travels with the file. Provide the font family name and a path to the font file. Stored obfuscated per the OOXML embedded-font scheme."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -391,14 +391,14 @@ credential_bindings = []
 [[tools]]
 name = "merge_documents"
 description = "Merge another document into this one. Appends all content with an optional section break between them."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "render_page"
-description = "Render a document page as PNG image. Returns the output file path."
-risk_class = "read_only"
+description = "Render a document page as a PNG image to a .png path inside the server's allowed directories. Returns the output file path. Replacing an existing file this server did not write needs overwrite: true."
+risk_class = "file_code_write"
 requires_approval = false
 credential_bindings = []
 
@@ -412,21 +412,21 @@ credential_bindings = []
 [[tools]]
 name = "replace_regex"
 description = "Find and replace using regex pattern. Supports capture groups ($1, $2) in replacement."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "format_table"
 description = "Format a table: width, alignment, borders, cell margins."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "format_table_cell"
 description = "Format a table cell: shading, vertical alignment, width, no-wrap."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -475,7 +475,7 @@ credential_bindings = []
 [[tools]]
 name = "cross_reference"
 description = "Insert a cross-reference (REF field) to a bookmark by name in the given paragraph. Shows the bookmarked text and updates when fields refresh. Create the bookmark first with add_bookmark."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -496,21 +496,21 @@ credential_bindings = []
 [[tools]]
 name = "reply_to_comment"
 description = "Add a threaded reply to an existing comment. Provide a new unique id, the parent_id of the comment being replied to, author, and text."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "resolve_comment"
 description = "Mark a comment (by id) as resolved/done."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "set_watermark"
 description = "Set a diagonal text watermark on every page (e.g. 'DRAFT', 'CONFIDENTIAL')."
-risk_class = "generated_write_draft"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -538,7 +538,7 @@ credential_bindings = []
 [[tools]]
 name = "resolve_tracked_changes"
 description = "Accept or reject tracked changes (revisions). Accept makes insertions permanent and removes deletions; reject removes insertions and restores deletions. Resolves a specific change_id, or all changes if omitted."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -566,14 +566,14 @@ credential_bindings = []
 [[tools]]
 name = "protect_document"
 description = "Protect the document. Types: 'readonly', 'forms' (only form fields editable), 'comments' (only comments allowed), 'trackedChanges'."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "unprotect_document"
 description = "Remove document protection."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
@@ -601,7 +601,7 @@ credential_bindings = []
 [[tools]]
 name = "style_table_banded"
 description = "Apply banded rows and header styling to a table. Makes tables look professional with alternating colors."
-risk_class = "read_only"
+risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 

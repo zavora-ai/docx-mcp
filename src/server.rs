@@ -1,8 +1,23 @@
 //! MCP server with tool routing.
 
+use std::sync::Arc;
+
 use crate::engine::{self, SharedStore};
+use crate::policy::{self, FsPolicy, OutputKind};
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::Deserialize;
+
+/// A tool result reporting a failure; the server marks it `isError`.
+fn error_json(message: impl std::fmt::Display) -> String {
+    serde_json::json!({"error": message.to_string()}).to_string()
+}
+
+fn unknown_handle(handle: &str) -> String {
+    error_json(format!(
+        "no open document has handle '{handle}'. create_document, create_novel and \
+         open_document return a handle; it lasts until close_document or until the server exits"
+    ))
+}
 
 /// Parse a catalog `data_keys` string into structured field descriptors.
 /// Grammar: comma-separated fields; `name[{a,b,c?}]` = array of objects with
@@ -97,18 +112,26 @@ pub struct HandleInput {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct OpenInput {
+    /// Path of the .docx to open, inside the server's allowed directories.
+    /// A relative path is resolved against the first of them.
     pub file_path: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SaveInput {
     pub document_handle: String,
+    /// Path to write, ending in .docx, inside the server's allowed directories.
     pub output_path: String,
+    /// Replace an existing file this server did not open or write itself.
+    /// Files the server opened or wrote can be saved over without it.
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct InsertParaInput {
     pub document_handle: String,
+    /// Body position, counting paragraphs and tables (0 is the top; the
+    /// document's content_elements count, or anything larger, appends).
     pub index: usize,
     pub text: String,
     /// "Heading1", "Heading2", "Heading3", "BodyText", "BodyTextIndent", "ChapterNum", "TitlePage", "Subtitle", "Author", "Copyright"
@@ -364,7 +387,10 @@ pub struct ImageBytesInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SavePdfInput {
     pub document_handle: String,
+    /// Path to write, ending in .pdf, inside the server's allowed directories.
     pub output_path: String,
+    /// Replace an existing file this server did not write itself.
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -376,6 +402,7 @@ pub struct ReadParasInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ReadParaInput {
     pub document_handle: String,
+    /// Position among paragraphs only, ignoring tables (0-based).
     pub index: usize,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -397,11 +424,14 @@ pub struct ReplaceInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DeleteInput {
     pub document_handle: String,
+    /// Body position, counting paragraphs and tables (0-based).
     pub index: usize,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct UpdateParaInput {
     pub document_handle: String,
+    /// Body position of the paragraph, counting paragraphs and tables alike
+    /// (the data-p value carried by editable_html).
     pub index: usize,
     pub text: String,
 }
@@ -416,6 +446,8 @@ pub struct RunSpec {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ParaRunsInput {
     pub document_handle: String,
+    /// Body position of the paragraph, counting paragraphs and tables alike
+    /// (the data-p value carried by editable_html).
     pub index: usize,
     pub runs: Vec<RunSpec>,
 }
@@ -443,6 +475,7 @@ pub struct FieldInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ParaFormatInput {
     pub document_handle: String,
+    /// Position among paragraphs only, ignoring tables (0-based).
     pub index: usize,
     pub alignment: Option<String>,
     pub space_before: Option<f64>,
@@ -452,6 +485,7 @@ pub struct ParaFormatInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ParaStyleInput {
     pub document_handle: String,
+    /// Position among paragraphs only, ignoring tables (0-based).
     pub index: usize,
     pub style: String,
 }
@@ -561,8 +595,10 @@ pub struct RenderPageInput {
     pub page_index: usize,
     /// DPI for rendering (default 150)
     pub dpi: Option<f64>,
-    /// Output file path for the PNG
+    /// Path to write, ending in .png, inside the server's allowed directories.
     pub output_path: String,
+    /// Replace an existing file this server did not write itself.
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -833,16 +869,81 @@ pub struct ThemeInput {
 
 // ── Server ───────────────────────────────────────────────────────────────────
 
+/// The DOCX MCP server: an in-memory document store behind the tool surface.
+///
+/// # Example
+///
+/// ```no_run
+/// use docx_mcp_server::DocxServer;
+/// use rmcp::{ServiceExt, transport::stdio};
+///
+/// # async fn run() -> anyhow::Result<()> {
+/// DocxServer::new().serve(stdio()).await?.waiting().await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct DocxServer {
     store: SharedStore,
+    pub(crate) policy: Arc<FsPolicy>,
+    pub(crate) tasks: rmcp::task_manager::TaskManager,
 }
 
 impl DocxServer {
+    /// A server whose file access follows the environment; see
+    /// [`FsPolicy::from_env`].
     pub fn new() -> Self {
+        Self::with_policy(FsPolicy::from_env())
+    }
+
+    /// A server with an explicit file-system policy, for embedding.
+    pub fn with_policy(policy: FsPolicy) -> Self {
         Self {
             store: engine::new_store(),
+            policy: Arc::new(policy),
+            tasks: rmcp::task_manager::TaskManager::new(),
         }
+    }
+
+    /// The file-system policy this server enforces.
+    pub fn policy(&self) -> &FsPolicy {
+        &self.policy
+    }
+
+    pub(crate) fn store(&self) -> &SharedStore {
+        &self.store
+    }
+
+    /// Put `doc` in the store unless the open-document limit is reached.
+    fn admit(
+        &self,
+        store: &mut engine::Store,
+        doc: zavora_docx::Document,
+    ) -> Result<String, String> {
+        if store.len() >= self.policy.max_documents {
+            return Err(format!(
+                "{} documents are open, the limit ({}); close_document one before opening another",
+                store.len(),
+                policy::MAX_DOCUMENTS_ENV
+            ));
+        }
+        Ok(store.insert(doc))
+    }
+
+    /// Whether writing `target` would replace a file this server neither
+    /// opened nor wrote, without the caller's `overwrite`.
+    fn refuse_overwrite(
+        store: &engine::Store,
+        target: &std::path::Path,
+        overwrite: Option<bool>,
+    ) -> Option<String> {
+        (target.exists() && !overwrite.unwrap_or(false) && !store.is_own(target)).then(|| {
+            error_json(format!(
+                "'{}' already exists and this server did not open or write it; \
+                 pass overwrite: true to replace it",
+                target.display()
+            ))
+        })
     }
 }
 
@@ -860,19 +961,31 @@ macro_rules! with_doc {
                 let result = $body(doc);
                 result
             }
-            None => serde_json::json!({"error": "Document not found"}).to_string(),
+            None => unknown_handle(&$handle),
         }
     }};
 }
 
-#[tool_router]
+#[tool_router(vis = "pub(crate)")]
 impl DocxServer {
     #[tool(
         description = "Create a new DOCX document. KDP book formats: 'kdp:technical' (6x9), 'kdp:novel' (5.25x8), 'kdp:cookbook' (8x10), 'kdp:children' (8.5x8.5), 'kdp:interior_design' (8.5x11), 'kdp:encyclopedia' (8.5x11 2-col), 'kdp:manga' (5x7.5). Business/professional formats (US Letter, themed, with seeded scaffold): 'business:report', 'business:resume', 'business:letter', 'business:memo', 'business:invoice', 'business:newsletter', 'business:academic', 'business:proposal', 'business:agenda', 'business:press_release', 'business:certificate', 'business:cover_letter', 'business:fax_cover', 'business:quote', 'business:purchase_order', 'business:receipt', 'business:flyer', 'business:contract', 'business:meeting_minutes', 'business:sign_in_sheet', 'business:business_plan'. Omit format for a blank document."
     )]
     pub async fn create_document(&self, Parameters(input): Parameters<CreateInput>) -> String {
         let mut doc = zavora_docx::Document::new();
-        let data = input.data.clone().unwrap_or(serde_json::Value::Null);
+        let mut data = input.data.clone().unwrap_or(serde_json::Value::Null);
+        // A template's logo is a file read from disk, so it passes the same
+        // policy as every other input path.
+        if let Some(logo) = data
+            .get("logo")
+            .and_then(serde_json::Value::as_str)
+            .filter(|logo| !logo.is_empty())
+        {
+            match self.policy.resolve_input(logo) {
+                Ok(path) => data["logo"] = serde_json::json!(path.display().to_string()),
+                Err(e) => return error_json(format!("logo: {e}")),
+            }
+        }
         let f = engine::Fields::new(&data);
         match input.format.as_deref() {
             Some("kdp:technical" | "kdp") => engine::create_kdp_technical(&mut doc),
@@ -906,8 +1019,10 @@ impl DocxServer {
             _ => {}
         }
         let mut store = self.store.lock().await;
-        let handle = store.insert(doc);
-        serde_json::json!({"handle": handle}).to_string()
+        match self.admit(&mut store, doc) {
+            Ok(handle) => serde_json::json!({"handle": handle}).to_string(),
+            Err(e) => error_json(e),
+        }
     }
 
     #[tool(
@@ -956,34 +1071,71 @@ impl DocxServer {
         };
         engine::create_novel(&mut doc, &cfg);
         let mut store = self.store.lock().await;
-        let handle = store.insert(doc);
-        serde_json::json!({"handle": handle}).to_string()
-    }
-
-    #[tool(description = "Open an existing .docx file from disk")]
-    pub async fn open_document(&self, Parameters(input): Parameters<OpenInput>) -> String {
-        match zavora_docx::Document::open(&input.file_path) {
-            Ok(doc) => {
-                let mut store = self.store.lock().await;
-                let handle = store.insert(doc);
-                serde_json::json!({"handle": handle}).to_string()
-            }
-            Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
+        match self.admit(&mut store, doc) {
+            Ok(handle) => serde_json::json!({"handle": handle}).to_string(),
+            Err(e) => error_json(e),
         }
     }
 
-    #[tool(description = "Save document to disk as .docx")]
-    pub async fn save_document(&self, Parameters(input): Parameters<SaveInput>) -> String {
-        with_doc!(
-            self.store,
-            input.document_handle,
-            |doc: &mut zavora_docx::Document| {
-                match doc.save(&input.output_path) {
-                    Ok(_) => serde_json::json!({"saved": input.output_path}).to_string(),
-                    Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
-                }
+    #[tool(
+        description = "Open an existing .docx file from disk and return a handle for the other tools. The path must be inside the server's allowed directories; the file must fit its size limits."
+    )]
+    pub async fn open_document(&self, Parameters(input): Parameters<OpenInput>) -> String {
+        let path = match self.policy.resolve_input(&input.file_path) {
+            Ok(path) => path,
+            Err(e) => return error_json(e),
+        };
+        let doc = match zavora_docx::Document::open_with_limits(&path, self.policy.read_limits) {
+            Ok(doc) => doc,
+            Err(e) => {
+                return error_json(format!("'{}' is not a usable .docx: {e}", input.file_path))
             }
-        )
+        };
+        let mut store = self.store.lock().await;
+        match self.admit(&mut store, doc) {
+            Ok(handle) => {
+                store.set_source(&handle, path.clone());
+                store.mark_own(path.clone());
+                serde_json::json!({"handle": handle, "path": path.display().to_string()})
+                    .to_string()
+            }
+            Err(e) => error_json(e),
+        }
+    }
+
+    #[tool(
+        description = "Save the document to disk as .docx. Saving over the file it was opened from, or one this server wrote, is allowed; replacing any other existing file needs overwrite: true."
+    )]
+    pub async fn save_document(&self, Parameters(input): Parameters<SaveInput>) -> String {
+        let target = match self
+            .policy
+            .resolve_output(&input.output_path, OutputKind::Docx)
+        {
+            Ok(target) => target,
+            Err(e) => return error_json(e),
+        };
+        let mut store = self.store.lock().await;
+        if let Some(refusal) = Self::refuse_overwrite(&store, &target, input.overwrite) {
+            return refusal;
+        }
+        let Some(doc) = store.get_mut(&input.document_handle) else {
+            return unknown_handle(&input.document_handle);
+        };
+        let bytes = match doc.to_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) => return error_json(e),
+        };
+        if let Err(e) = policy::write_atomically(&target, &bytes) {
+            return error_json(e);
+        }
+        store.mark_own(target.clone());
+        store.set_source(&input.document_handle, target.clone());
+        serde_json::json!({
+            "saved": input.output_path,
+            "path": target.display().to_string(),
+            "bytes": bytes.len(),
+        })
+        .to_string()
     }
 
     #[tool(description = "Close a document and free memory")]
@@ -1021,7 +1173,8 @@ impl DocxServer {
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let mut para = doc.insert_paragraph(input.index, "");
+                let at = input.index.min(doc.content_count());
+                let mut para = doc.insert_paragraph(at, "");
 
                 if input.page_break_before.unwrap_or(false) {
                     para = para.page_break_before(true);
@@ -1083,7 +1236,7 @@ impl DocxServer {
                     }
                 }
 
-                serde_json::json!({"index": input.index}).to_string()
+                serde_json::json!({"index": at}).to_string()
             }
         )
     }
@@ -1130,8 +1283,9 @@ impl DocxServer {
                 if input.rows.saturating_mul(input.cols) > 50_000 || input.cols > 1000 {
                     serde_json::json!({"error": "TABLE_TOO_LARGE", "message": "rows*cols must be <= 50000 and cols <= 1000"}).to_string()
                 } else {
-                    doc.insert_table(input.index, input.rows, input.cols);
-                    serde_json::json!({"index": input.index, "rows": input.rows, "cols": input.cols})
+                    let at = input.index.min(doc.content_count());
+                    doc.insert_table(at, input.rows, input.cols);
+                    serde_json::json!({"index": at, "rows": input.rows, "cols": input.cols})
                         .to_string()
                 }
             }
@@ -1159,16 +1313,18 @@ impl DocxServer {
         )
     }
 
-    #[tool(description = "Add an image from file path")]
+    #[tool(
+        description = "Add an image from a file inside the server's allowed directories (PNG, JPEG, GIF, BMP or TIFF)."
+    )]
     pub async fn add_image(&self, Parameters(input): Parameters<ImageInput>) -> String {
+        let img_data = match self.policy.read_input(&input.image_path) {
+            Ok((_, data)) => data,
+            Err(e) => return error_json(e),
+        };
         with_doc!(
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let img_data = match std::fs::read(&input.image_path) {
-                    Ok(d) => d,
-                    Err(e) => return serde_json::json!({"error": e.to_string()}).to_string(),
-                };
                 let ext = input.image_path.rsplit('.').next().unwrap_or("png");
                 let filename = format!("image.{}", ext);
                 let w = zavora_docx::Length::inches(input.width.unwrap_or(4.0));
@@ -1215,14 +1371,14 @@ impl DocxServer {
         &self,
         Parameters(input): Parameters<PageBackgroundInput>,
     ) -> String {
+        let img_data = match self.policy.read_input(&input.image_path) {
+            Ok((_, data)) => data,
+            Err(e) => return error_json(e),
+        };
         with_doc!(
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let img_data = match std::fs::read(&input.image_path) {
-                    Ok(d) => d,
-                    Err(e) => return serde_json::json!({"error": e.to_string()}).to_string(),
-                };
                 let ext = input.image_path.rsplit('.').next().unwrap_or("png");
                 let at = doc.add_page_background_at(input.index, &img_data, &format!("bg.{ext}"));
                 serde_json::json!({"anchored_at": at}).to_string()
@@ -1408,8 +1564,9 @@ impl DocxServer {
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let found = doc.insert_toc(input.index, 3);
-                serde_json::json!({"index": input.index, "headings_found": found}).to_string()
+                let at = input.index.min(doc.content_count());
+                let found = doc.insert_toc(at, 3);
+                serde_json::json!({"index": at, "headings_found": found}).to_string()
             }
         )
     }
@@ -1582,18 +1739,38 @@ impl DocxServer {
         )
     }
 
-    #[tool(description = "Export document as PDF. Saves to the given file path.")]
+    #[tool(
+        description = "Export the document as PDF to a .pdf path inside the server's allowed directories. Replacing an existing file this server did not write needs overwrite: true."
+    )]
     pub async fn save_pdf(&self, Parameters(input): Parameters<SavePdfInput>) -> String {
-        with_doc!(
-            self.store,
-            input.document_handle,
-            |doc: &mut zavora_docx::Document| {
-                match doc.save_pdf(&input.output_path) {
-                    Ok(_) => serde_json::json!({"saved": input.output_path}).to_string(),
-                    Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
-                }
-            }
-        )
+        let target = match self
+            .policy
+            .resolve_output(&input.output_path, OutputKind::Pdf)
+        {
+            Ok(target) => target,
+            Err(e) => return error_json(e),
+        };
+        let mut store = self.store.lock().await;
+        if let Some(refusal) = Self::refuse_overwrite(&store, &target, input.overwrite) {
+            return refusal;
+        }
+        let Some(doc) = store.get_mut(&input.document_handle) else {
+            return unknown_handle(&input.document_handle);
+        };
+        let bytes = match doc.to_pdf() {
+            Ok(bytes) => bytes,
+            Err(e) => return error_json(e),
+        };
+        if let Err(e) = policy::write_atomically(&target, &bytes) {
+            return error_json(e);
+        }
+        store.mark_own(target.clone());
+        serde_json::json!({
+            "saved": input.output_path,
+            "path": target.display().to_string(),
+            "bytes": bytes.len(),
+        })
+        .to_string()
     }
 
     #[tool(
@@ -1716,14 +1893,17 @@ impl DocxServer {
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                if input.index >= doc.paragraph_count() {
-                    return serde_json::json!({"error": "INDEX_OUT_OF_BOUNDS"}).to_string();
-                }
-                // Preserve the existing paragraph style id, if any.
-                let style = doc
-                    .paragraphs()
-                    .get(input.index)
-                    .and_then(|p| p.style_id().map(String::from));
+                // The index counts paragraphs and tables, as editable_html's data-p
+                // does. Reading the style by paragraph count and removing by content
+                // count deleted a table, or the wrong paragraph, in any document
+                // with a table above the edit.
+                let Some(paragraph) = doc.paragraph_at(input.index) else {
+                    return error_json(format!(
+                        "body position {} is not a paragraph (it is a table or past the end)",
+                        input.index
+                    ));
+                };
+                let style = paragraph.style_id().map(String::from);
                 doc.remove_content(input.index);
                 let mut para = doc.insert_paragraph(input.index, "");
                 if let Some(ref s) = style {
@@ -1932,7 +2112,8 @@ impl DocxServer {
                 if rows.saturating_mul(cols) > 50_000 || cols > 1000 {
                     return serde_json::json!({"error": "TABLE_TOO_LARGE", "message": "rows*cols must be <= 50000 and cols <= 1000"}).to_string();
                 }
-                let mut table = doc.insert_table(input.index, rows, cols);
+                let at = input.index.min(doc.content_count());
+                let mut table = doc.insert_table(at, rows, cols);
                 // Set headers
                 for (c, header) in input.headers.iter().enumerate() {
                     if let Some(mut cell) = table.cell(0, c) {
@@ -1947,7 +2128,7 @@ impl DocxServer {
                         }
                     }
                 }
-                serde_json::json!({"index": input.index, "rows": rows, "cols": cols}).to_string()
+                serde_json::json!({"index": at, "rows": rows, "cols": cols}).to_string()
             }
         )
     }
@@ -1968,7 +2149,8 @@ impl DocxServer {
                     Some(mut table) => {
                         if input.direction == "horizontal" {
                             if let Some(cell) = table.cell(input.start_row, input.start_col) {
-                                cell.grid_span(input.span as u32);
+                                // Word allows 63 columns; the server's tables allow 1000.
+                                cell.grid_span(input.span.clamp(1, 1000) as u32);
                             }
                         } else {
                             // vertical merge: restart on first cell, continue on subsequent.
@@ -2096,9 +2278,9 @@ impl DocxServer {
         description = "Embed a font file (.ttf/.otf) in the document so it travels with the file. Provide the font family name and a path to the font file. Stored obfuscated per the OOXML embedded-font scheme."
     )]
     async fn embed_font(&self, Parameters(input): Parameters<EmbedFontInput>) -> String {
-        let data = match std::fs::read(&input.font_path) {
-            Ok(d) => d,
-            Err(e) => return serde_json::json!({"error": e.to_string()}).to_string(),
+        let data = match self.policy.read_input(&input.font_path) {
+            Ok((_, data)) => data,
+            Err(e) => return error_json(e),
         };
         with_doc!(
             self.store,
@@ -2166,9 +2348,15 @@ impl DocxServer {
         &self,
         Parameters(input): Parameters<MergeDocumentsInput>,
     ) -> String {
-        let other = match zavora_docx::Document::open(&input.other_path) {
-            Ok(d) => d,
-            Err(e) => return serde_json::json!({"error": e.to_string()}).to_string(),
+        let other = match self
+            .policy
+            .resolve_input(&input.other_path)
+            .and_then(|path| {
+                zavora_docx::Document::open_with_limits(&path, self.policy.read_limits)
+                    .map_err(|e| format!("'{}' is not a usable .docx: {e}", input.other_path))
+            }) {
+            Ok(doc) => doc,
+            Err(e) => return error_json(e),
         };
         with_doc!(
             self.store,
@@ -2191,25 +2379,46 @@ impl DocxServer {
         )
     }
 
-    #[tool(description = "Render a document page as PNG image. Returns the output file path.")]
+    #[tool(
+        description = "Render a document page as a PNG image to a .png path inside the server's allowed directories. Returns the output file path. Replacing an existing file this server did not write needs overwrite: true."
+    )]
     pub async fn render_page(&self, Parameters(input): Parameters<RenderPageInput>) -> String {
-        with_doc!(
-            self.store,
-            input.document_handle,
-            |doc: &mut zavora_docx::Document| {
-                let dpi = input.dpi.unwrap_or(150.0).clamp(1.0, 600.0);
-                match doc.render_page_to_png(input.page_index, dpi) {
-                Ok(Some(png_data)) => {
-                    match std::fs::write(&input.output_path, &png_data) {
-                        Ok(_) => serde_json::json!({"rendered": input.output_path, "bytes": png_data.len()}).to_string(),
-                        Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
-                    }
-                }
-                Ok(None) => serde_json::json!({"error": "PAGE_NOT_FOUND"}).to_string(),
-                Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
+        let target = match self
+            .policy
+            .resolve_output(&input.output_path, OutputKind::Png)
+        {
+            Ok(target) => target,
+            Err(e) => return error_json(e),
+        };
+        let mut store = self.store.lock().await;
+        if let Some(refusal) = Self::refuse_overwrite(&store, &target, input.overwrite) {
+            return refusal;
+        }
+        let Some(doc) = store.get_mut(&input.document_handle) else {
+            return unknown_handle(&input.document_handle);
+        };
+        let dpi = input.dpi.unwrap_or(150.0).clamp(1.0, 600.0);
+        let png = match doc.render_page_to_png(input.page_index, dpi) {
+            Ok(Some(png)) => png,
+            Ok(None) => {
+                return serde_json::json!({
+                    "error": format!("the document has no page {}", input.page_index),
+                    "code": "PAGE_NOT_FOUND",
+                })
+                .to_string();
             }
-            }
-        )
+            Err(e) => return error_json(e),
+        };
+        if let Err(e) = policy::write_atomically(&target, &png) {
+            return error_json(e);
+        }
+        store.mark_own(target.clone());
+        serde_json::json!({
+            "rendered": input.output_path,
+            "path": target.display().to_string(),
+            "bytes": png.len(),
+        })
+        .to_string()
     }
 
     #[tool(
@@ -2353,7 +2562,8 @@ impl DocxServer {
                     Some("oddPage") => zavora_docx::SectionBreak::OddPage,
                     _ => zavora_docx::SectionBreak::NextPage,
                 };
-                let mut para = doc.insert_paragraph(input.index, "");
+                let at = input.index.min(doc.content_count());
+                let mut para = doc.insert_paragraph(at, "");
                 para = para.section_break(bt);
                 if let Some(o) = &input.orientation {
                     match o.as_str() {
@@ -2372,7 +2582,7 @@ impl DocxServer {
                         zavora_docx::Length::inches(h),
                     );
                 }
-                serde_json::json!({"inserted": true, "index": input.index}).to_string()
+                serde_json::json!({"inserted": true, "index": at}).to_string()
             }
         )
     }
@@ -2974,11 +3184,4 @@ mod parse_tests {
             serde_json::json!(["title", "dates", "bullets[]"])
         );
     }
-}
-
-adk_mcp_sdk::mcp_2026_server! {
-    server: DocxServer,
-    task_tools: ["insert_run", "render_page"],
-    approval_tools: [],
-    cache_ttl_ms: 60_000,
 }

@@ -1,6 +1,7 @@
 //! Core document engine using rdocx.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -9,13 +10,30 @@ use zavora_docx::{Alignment, BorderStyle, Document, Length};
 /// In-memory document store.
 pub struct Store {
     docs: HashMap<String, Document>,
+    /// The file each document was opened from or last saved to.
+    sources: HashMap<String, PathBuf>,
+    /// Files this server opened or wrote. Writing over one of them needs no
+    /// `overwrite` flag; writing over any other existing file does.
+    own_files: HashSet<PathBuf>,
 }
 
 impl Store {
     pub fn new() -> Self {
         Self {
             docs: HashMap::new(),
+            sources: HashMap::new(),
+            own_files: HashSet::new(),
         }
+    }
+
+    /// Record that this server opened or wrote `path`.
+    pub fn mark_own(&mut self, path: PathBuf) {
+        self.own_files.insert(path);
+    }
+
+    /// Whether this server opened or wrote `path`.
+    pub fn is_own(&self, path: &Path) -> bool {
+        self.own_files.contains(path)
     }
 
     pub fn insert(&mut self, doc: Document) -> String {
@@ -29,7 +47,36 @@ impl Store {
     }
 
     pub fn remove(&mut self, handle: &str) -> bool {
+        self.sources.remove(handle);
         self.docs.remove(handle).is_some()
+    }
+
+    /// How many documents are open.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Whether no document is open.
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// The handles of the open documents, in a stable order.
+    pub fn handles(&self) -> Vec<String> {
+        let ordered: BTreeMap<&String, ()> = self.docs.keys().map(|k| (k, ())).collect();
+        ordered.into_keys().cloned().collect()
+    }
+
+    /// The file `handle` was opened from or last saved to.
+    pub fn source(&self, handle: &str) -> Option<&Path> {
+        self.sources.get(handle).map(PathBuf::as_path)
+    }
+
+    /// Record the file `handle` now belongs to.
+    pub fn set_source(&mut self, handle: &str, path: PathBuf) {
+        if self.docs.contains_key(handle) {
+            self.sources.insert(handle.to_string(), path);
+        }
     }
 }
 
@@ -1940,6 +1987,8 @@ pub fn insert_code_block(
     let highlight_rust = language.is_some_and(|language| {
         language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs")
     });
+    // Clamp once so `index + i` cannot overflow for an index past the end.
+    let index = index.min(doc.content_count());
 
     for (i, line) in lines.iter().enumerate() {
         let mut para = doc.insert_paragraph(index + i, "");
@@ -2019,6 +2068,8 @@ pub fn insert_chapter_opening(doc: &mut Document, index: usize, text: &str, font
     let mut chars = text.chars();
     let first: String = chars.by_ref().take(1).collect();
     let rest: String = chars.collect();
+    // Clamp once so the body paragraph lands right after the drop cap.
+    let index = index.min(doc.content_count());
 
     // Paragraph 1: the drop-cap letter alone. Use a 2-line frame and size the
     // letter (~3.8x body) so its cap-height fills exactly those two lines —
