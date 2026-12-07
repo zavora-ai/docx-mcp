@@ -12,7 +12,8 @@ use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt};
 use serde_json::{json, Value};
 
-/// A host on the current protocol that can elicit and run tasks.
+/// A host on the current protocol that can elicit and run tasks. The server never elicits:
+/// the overwrite rule is the same for every host.
 #[derive(Clone)]
 struct CurrentHost;
 
@@ -303,7 +304,7 @@ async fn a_host_creates_reads_saves_and_is_refused_over_stdio() {
 }
 
 #[tokio::test]
-async fn replacing_a_foreign_file_asks_the_user_first() {
+async fn a_host_that_can_elicit_replaces_a_foreign_file_with_the_overwrite_flag() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("theirs.docx"), b"not ours").unwrap();
     let client = start_current(root.path()).await;
@@ -312,71 +313,140 @@ async fn replacing_a_foreign_file_asks_the_user_first() {
         .as_str()
         .unwrap()
         .to_string();
-    let arguments = json!({"document_handle": handle, "output_path": "theirs.docx"});
 
-    // First round: the server asks instead of writing.
-    let CallToolResponse::InputRequired(asked) = client
-        .call_tool_once(call("save_document", arguments.clone()))
+    // No flag: refused outright, with no input request, and nothing is written.
+    let response = client
+        .call_tool_once(call(
+            "save_document",
+            json!({"document_handle": handle, "output_path": "theirs.docx"}),
+        ))
         .await
-        .unwrap()
-    else {
-        panic!("expected an input request");
+        .unwrap();
+    let CallToolResponse::Complete(refused) = response else {
+        panic!("expected a complete result, got {response:?}");
     };
-    let state = asked.request_state.clone().expect("sealed state");
-    assert!(asked
-        .input_requests
-        .as_ref()
-        .unwrap()
-        .contains_key("confirm_overwrite"));
+    assert_eq!(refused.is_error, Some(true));
+    assert!(
+        text_of(&refused).contains("overwrite: true"),
+        "{}",
+        text_of(&refused)
+    );
     assert_eq!(
         std::fs::read(root.path().join("theirs.docx")).unwrap(),
         b"not ours"
     );
 
-    // Declined: nothing is written.
-    let declined = call("save_document", arguments.clone())
-        .with_input_responses(
-            [(
-                "confirm_overwrite".to_string(),
-                json!({"action": "decline"}),
-            )]
-            .into(),
-        )
-        .with_request_state(state.clone());
-    let CallToolResponse::Complete(result) = client.call_tool_once(declined).await.unwrap() else {
-        panic!("expected a complete result");
-    };
-    assert_eq!(result.is_error, Some(true));
-    assert_eq!(
-        std::fs::read(root.path().join("theirs.docx")).unwrap(),
-        b"not ours"
-    );
-
-    // A forged state is refused.
-    let forged = call("save_document", arguments.clone())
-        .with_input_responses(
-            [("confirm_overwrite".to_string(), json!({"action": "accept"}))].into(),
-        )
-        .with_request_state("rs1.forged");
-    assert!(client.call_tool_once(forged).await.is_err());
-
-    // Accepted: the file is replaced.
-    let accepted = call("save_document", arguments)
-        .with_input_responses(
-            [(
-                "confirm_overwrite".to_string(),
-                json!({"action": "accept", "content": {}}),
-            )]
-            .into(),
-        )
-        .with_request_state(state);
-    let CallToolResponse::Complete(result) = client.call_tool_once(accepted).await.unwrap() else {
-        panic!("expected a complete result");
-    };
-    assert_eq!(result.is_error, Some(false), "{}", text_of(&result));
+    // overwrite: true is enough, whatever the client can elicit.
+    let saved = complete(
+        &client,
+        "save_document",
+        json!({"document_handle": handle, "output_path": "theirs.docx", "overwrite": true}),
+    )
+    .await;
+    assert_eq!(saved.is_error, Some(false), "{}", text_of(&saved));
+    assert_eq!(saved.structured_content.unwrap()["replaced_existing"], true);
     assert_ne!(
         std::fs::read(root.path().join("theirs.docx")).unwrap(),
         b"not ours"
+    );
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_document_may_replace_only_the_files_it_opened_or_wrote() {
+    let root = tempfile::tempdir().unwrap();
+    let client = start_legacy(root.path()).await;
+    let handle_of = |result: CallToolResult| {
+        result.structured_content.unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = handle_of(complete(&client, "create_document", json!({})).await);
+    let second = handle_of(complete(&client, "create_document", json!({})).await);
+    let save = |handle: &str, overwrite: Option<bool>| {
+        let mut arguments = json!({"document_handle": handle, "output_path": "shared.docx"});
+        if let Some(overwrite) = overwrite {
+            arguments["overwrite"] = json!(overwrite);
+        }
+        arguments
+    };
+
+    let written = complete(&client, "save_document", save(&first, None)).await;
+    assert_eq!(
+        written.structured_content.unwrap()["replaced_existing"],
+        false
+    );
+    // The same document saves over its own file again without the flag.
+    let again = complete(&client, "save_document", save(&first, None)).await;
+    assert_eq!(again.is_error, Some(false), "{}", text_of(&again));
+    assert_eq!(again.structured_content.unwrap()["replaced_existing"], true);
+    // Another document did not write it: it needs the flag.
+    let refused = complete(&client, "save_document", save(&second, None)).await;
+    assert_eq!(refused.is_error, Some(true));
+    let forced = complete(&client, "save_document", save(&second, Some(true))).await;
+    assert_eq!(forced.is_error, Some(false), "{}", text_of(&forced));
+    // A document opened from the file may save over it.
+    let opened = handle_of(
+        complete(
+            &client,
+            "open_document",
+            json!({"file_path": "shared.docx"}),
+        )
+        .await,
+    );
+    let resaved = complete(&client, "save_document", save(&opened, None)).await;
+    assert_eq!(resaved.is_error, Some(false), "{}", text_of(&resaved));
+    // A PNG the first document did not render is someone else's too.
+    std::fs::write(root.path().join("page.png"), b"not ours").unwrap();
+    let render = complete(
+        &client,
+        "render_page",
+        json!({"document_handle": first, "page_index": 0, "output_path": "page.png"}),
+    )
+    .await;
+    assert_eq!(render.is_error, Some(true));
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn started_in_the_file_system_root_without_roots_file_access_is_disabled() {
+    let command =
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_docx-mcp-server")).configure(|cmd| {
+            cmd.current_dir("/")
+                .env_remove("DOCX_MCP_ROOTS")
+                .env("RUST_LOG", "off");
+        });
+    let client = LegacyHost
+        .serve(TokioChildProcess::new(command).expect("spawn the server"))
+        .await
+        .expect("connect to the server");
+    let created = complete(&client, "create_document", json!({})).await;
+    let handle = created.structured_content.unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let outside = std::env::temp_dir().join(format!("docx-x1-{}.docx", std::process::id()));
+    let refused = complete(
+        &client,
+        "save_document",
+        json!({"document_handle": handle, "output_path": outside.display().to_string()}),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(
+        text_of(&refused).contains("file access is disabled"),
+        "{}",
+        text_of(&refused)
+    );
+    assert!(!outside.exists());
+    let read = complete(&client, "open_document", json!({"file_path": "/etc/hosts"})).await;
+    assert!(
+        text_of(&read).contains("file access is disabled"),
+        "{}",
+        text_of(&read)
     );
 
     client.cancel().await.unwrap();

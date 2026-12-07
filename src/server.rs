@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::engine::{self, SharedStore};
 use crate::policy::{self, FsPolicy, OutputKind};
+use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::Deserialize;
 
@@ -17,6 +18,52 @@ fn unknown_handle(handle: &str) -> String {
         "no open document has handle '{handle}'. create_document, create_novel and \
          open_document return a handle; it lasts until close_document or until the server exits"
     ))
+}
+
+/// The size, in inches, to draw an image at: both sides when the caller gives both; the
+/// other side from the image's aspect ratio when it gives one; otherwise the natural size at
+/// 96 pixels per inch, shrunk to fit the text width. An image whose size cannot be read
+/// (TIFF) falls back to 4 x 3 inches for any side not given.
+fn image_size_inches(
+    doc: &zavora_docx::Document,
+    data: &[u8],
+    width: Option<f64>,
+    height: Option<f64>,
+) -> (f64, f64) {
+    let Some((px_w, px_h)) = zavora_docx::image_dimensions(data) else {
+        return (width.unwrap_or(4.0), height.unwrap_or(3.0));
+    };
+    let ratio = f64::from(px_h) / f64::from(px_w);
+    match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w * ratio),
+        (None, Some(h)) => (h / ratio, h),
+        (None, None) => {
+            let sect = doc.section_properties();
+            let twips = |value: Option<i32>, default: i32| f64::from(value.unwrap_or(default));
+            let text_width = (twips(sect.and_then(|s| s.page_width.map(|t| t.0)), 12240)
+                - twips(sect.and_then(|s| s.margin_left.map(|t| t.0)), 1440)
+                - twips(sect.and_then(|s| s.margin_right.map(|t| t.0)), 1440))
+                / 1440.0;
+            let natural = f64::from(px_w) / 96.0;
+            let w = natural.min(text_width.max(1.0));
+            (w, w * ratio)
+        }
+    }
+}
+
+/// A heading tree as JSON: each heading's level, text and the headings under it.
+pub(crate) fn outline_json(nodes: &[zavora_docx::OutlineNode]) -> Vec<serde_json::Value> {
+    nodes
+        .iter()
+        .map(|node| {
+            serde_json::json!({
+                "level": node.level,
+                "text": node.text,
+                "children": outline_json(&node.children),
+            })
+        })
+        .collect()
 }
 
 /// Parse a catalog `data_keys` string into structured field descriptors.
@@ -74,6 +121,7 @@ fn parse_data_keys(s: &str) -> Vec<serde_json::Value> {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateInput {
+    /// Document title, stored in the file's properties (Word shows it under File > Info).
     pub title: Option<String>,
     /// "kdp:technical", "kdp:novel", "kdp:cookbook", "kdp:children", "kdp:interior_design", "kdp:encyclopedia", "kdp:manga", or omit for blank
     pub format: Option<String>,
@@ -122,8 +170,8 @@ pub struct SaveInput {
     pub document_handle: String,
     /// Path to write, ending in .docx, inside the server's allowed directories.
     pub output_path: String,
-    /// Replace an existing file this server did not open or write itself.
-    /// Files the server opened or wrote can be saved over without it.
+    /// Replace an existing file this document did not open or write. The file it was
+    /// opened from, or one it wrote, can be saved over without it.
     pub overwrite: Option<bool>,
 }
 
@@ -179,7 +227,8 @@ pub struct CellInput {
 pub struct ImageInput {
     pub document_handle: String,
     pub image_path: String,
-    /// Width in inches
+    /// Width in inches. Give only width or only height to keep the image's aspect ratio;
+    /// give neither for its natural size (96 pixels per inch), shrunk to the text width.
     pub width: Option<f64>,
     /// Height in inches
     pub height: Option<f64>,
@@ -197,7 +246,7 @@ pub struct ImageInput {
     pub border_width: Option<f64>,
     /// Drop shadow color hex (e.g. "808080")
     pub shadow_color: Option<String>,
-    /// Accessibility alt-text title
+    /// Alternative text: what Word shows as the picture's alt text and a screen reader reads
     pub alt_text: Option<String>,
 }
 
@@ -389,7 +438,7 @@ pub struct SavePdfInput {
     pub document_handle: String,
     /// Path to write, ending in .pdf, inside the server's allowed directories.
     pub output_path: String,
-    /// Replace an existing file this server did not write itself.
+    /// Replace an existing file this document did not write.
     pub overwrite: Option<bool>,
 }
 
@@ -595,9 +644,10 @@ pub struct RenderPageInput {
     pub page_index: usize,
     /// DPI for rendering (default 150)
     pub dpi: Option<f64>,
-    /// Path to write, ending in .png, inside the server's allowed directories.
-    pub output_path: String,
-    /// Replace an existing file this server did not write itself.
+    /// Path to write, ending in .png, inside the server's allowed directories. Leave it out to
+    /// get the image back in the result instead of a file.
+    pub output_path: Option<String>,
+    /// Replace an existing file this document did not write.
     pub overwrite: Option<bool>,
 }
 
@@ -707,6 +757,7 @@ pub struct CommentRangeInput {
     pub document_handle: String,
     pub paragraph_index: usize,
     pub comment_id: u32,
+    /// Text already in the paragraph to mark; its first occurrence is marked, unchanged
     pub commented_text: String,
 }
 
@@ -930,17 +981,19 @@ impl DocxServer {
         Ok(store.insert(doc))
     }
 
-    /// Whether writing `target` would replace a file this server neither
-    /// opened nor wrote, without the caller's `overwrite`.
+    /// The refusal for a write that would replace an existing file `handle` neither opened
+    /// nor wrote, when the caller did not pass `overwrite: true`; the same rule the Excel and
+    /// slides servers apply. A file another handle wrote counts as someone else's.
     fn refuse_overwrite(
         store: &engine::Store,
+        handle: &str,
         target: &std::path::Path,
         overwrite: Option<bool>,
     ) -> Option<String> {
-        (target.exists() && !overwrite.unwrap_or(false) && !store.is_own(target)).then(|| {
+        (target.exists() && !overwrite.unwrap_or(false) && !store.owns(handle, target)).then(|| {
             error_json(format!(
-                "'{}' already exists and this server did not open or write it; \
-                 pass overwrite: true to replace it",
+                "'{}' already exists and this document did not open or write it; \
+                     pass overwrite: true to replace it, or choose another output_path",
                 target.display()
             ))
         })
@@ -1016,7 +1069,17 @@ impl DocxServer {
             Some("business:meeting_minutes") => engine::create_meeting_minutes(&mut doc, &f),
             Some("business:sign_in_sheet") => engine::create_sign_in_sheet(&mut doc, &f),
             Some("business:business_plan") => engine::create_business_plan(&mut doc, &f),
-            _ => {}
+            Some(other) => {
+                return error_json(format!(
+                    "unknown format '{other}': use one of the kdp:* or business:* formats \
+                     this tool's description lists (list_templates describes the business ones), \
+                     or omit format for a blank document"
+                ));
+            }
+            None => {}
+        }
+        if let Some(title) = input.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            doc.set_title(title);
         }
         let mut store = self.store.lock().await;
         match self.admit(&mut store, doc) {
@@ -1095,7 +1158,7 @@ impl DocxServer {
         match self.admit(&mut store, doc) {
             Ok(handle) => {
                 store.set_source(&handle, path.clone());
-                store.mark_own(path.clone());
+                store.record_write(&handle, path.clone());
                 serde_json::json!({"handle": handle, "path": path.display().to_string()})
                     .to_string()
             }
@@ -1104,7 +1167,7 @@ impl DocxServer {
     }
 
     #[tool(
-        description = "Save the document to disk as .docx. Saving over the file it was opened from, or one this server wrote, is allowed; replacing any other existing file needs overwrite: true."
+        description = "Save the document to disk as .docx. Saving over the file this document was opened from or last wrote is allowed; replacing any other existing file needs overwrite: true. The result's replaced_existing says whether a file was replaced."
     )]
     pub async fn save_document(&self, Parameters(input): Parameters<SaveInput>) -> String {
         let target = match self
@@ -1115,7 +1178,12 @@ impl DocxServer {
             Err(e) => return error_json(e),
         };
         let mut store = self.store.lock().await;
-        if let Some(refusal) = Self::refuse_overwrite(&store, &target, input.overwrite) {
+        if store.get_mut(&input.document_handle).is_none() {
+            return unknown_handle(&input.document_handle);
+        }
+        if let Some(refusal) =
+            Self::refuse_overwrite(&store, &input.document_handle, &target, input.overwrite)
+        {
             return refusal;
         }
         let Some(doc) = store.get_mut(&input.document_handle) else {
@@ -1125,15 +1193,17 @@ impl DocxServer {
             Ok(bytes) => bytes,
             Err(e) => return error_json(e),
         };
+        let replaced = target.exists();
         if let Err(e) = policy::write_atomically(&target, &bytes) {
             return error_json(e);
         }
-        store.mark_own(target.clone());
+        store.record_write(&input.document_handle, target.clone());
         store.set_source(&input.document_handle, target.clone());
         serde_json::json!({
             "saved": input.output_path,
             "path": target.display().to_string(),
             "bytes": bytes.len(),
+            "replaced_existing": replaced,
         })
         .to_string()
     }
@@ -1321,14 +1391,27 @@ impl DocxServer {
             Ok((_, data)) => data,
             Err(e) => return error_json(e),
         };
+        let Some(format) = zavora_docx::ImageFormat::detect(&img_data) else {
+            return error_json(format!(
+                "'{}' is not a PNG, JPEG, GIF, BMP or TIFF image",
+                input.image_path
+            ));
+        };
+        for (name, value) in [("width", input.width), ("height", input.height)] {
+            if let Some(value) = value.filter(|v| !(v.is_finite() && *v > 0.0 && *v <= 22.0)) {
+                return error_json(format!(
+                    "{name} must be more than 0 and at most 22 inches, not {value}"
+                ));
+            }
+        }
         with_doc!(
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let ext = input.image_path.rsplit('.').next().unwrap_or("png");
-                let filename = format!("image.{}", ext);
-                let w = zavora_docx::Length::inches(input.width.unwrap_or(4.0));
-                let h = zavora_docx::Length::inches(input.height.unwrap_or(3.0));
+                let filename = format!("image.{}", format.extension());
+                let (width, height) = image_size_inches(doc, &img_data, input.width, input.height);
+                let w = zavora_docx::Length::inches(width);
+                let h = zavora_docx::Length::inches(height);
                 let has_feature = input.rotation.is_some()
                     || input.flip_h.is_some()
                     || input.flip_v.is_some()
@@ -1353,13 +1436,20 @@ impl DocxServer {
                             .border_color
                             .map(|c| (c, (input.border_width.unwrap_or(1.0) * 12700.0) as i64)),
                         shadow: input.shadow_color,
-                        title: input.alt_text,
+                        description: input.alt_text,
+                        ..Default::default()
                     };
                     doc.add_picture_with(&img_data, &filename, w, h, props);
                 } else {
                     doc.add_picture(&img_data, &filename, w, h);
                 }
-                serde_json::json!({"added": true}).to_string()
+                let round = |inches: f64| (inches * 1000.0).round() / 1000.0;
+                serde_json::json!({
+                    "added": true,
+                    "width": round(width),
+                    "height": round(height),
+                })
+                .to_string()
             }
         )
     }
@@ -1375,11 +1465,17 @@ impl DocxServer {
             Ok((_, data)) => data,
             Err(e) => return error_json(e),
         };
+        let Some(format) = zavora_docx::ImageFormat::detect(&img_data) else {
+            return error_json(format!(
+                "'{}' is not a PNG, JPEG, GIF, BMP or TIFF image",
+                input.image_path
+            ));
+        };
         with_doc!(
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let ext = input.image_path.rsplit('.').next().unwrap_or("png");
+                let ext = format.extension();
                 let at = doc.add_page_background_at(input.index, &img_data, &format!("bg.{ext}"));
                 serde_json::json!({"anchored_at": at}).to_string()
             }
@@ -1557,7 +1653,7 @@ impl DocxServer {
     }
 
     #[tool(
-        description = "Insert a linked Table of Contents at the given position. IMPORTANT: call this AFTER all headings have been added — it scans for paragraphs styled Heading1/2/3 and builds entries with page numbers. Apply heading styles via insert_paragraph with style=Heading1/2/3 (not direct formatting), or the TOC will be empty. Returns headings_found."
+        description = "Insert a linked Table of Contents at the given position. IMPORTANT: call this AFTER all headings have been added — it scans for paragraphs styled Heading1/2/3 and builds entries with page numbers. Apply heading styles via insert_paragraph with style=Heading1/2/3 (not direct formatting), or the TOC will be empty. Page numbers come from the server's own page layout and are refreshed on every save and export; Word recomputes them when the reader updates the field. Returns headings_found."
     )]
     pub async fn add_toc(&self, Parameters(input): Parameters<TocInput>) -> String {
         with_doc!(
@@ -1614,7 +1710,9 @@ impl DocxServer {
         )
     }
 
-    #[tool(description = "Set header and/or footer text. Use {{PAGE}} for page numbers.")]
+    #[tool(
+        description = "Set header and/or footer text. {{PAGE}} becomes the page number and {{NUMPAGES}} the page count, as Word fields (e.g. \"Page {{PAGE}} of {{NUMPAGES}}\")."
+    )]
     pub async fn set_header_footer(
         &self,
         Parameters(input): Parameters<HeaderFooterInput>,
@@ -1624,10 +1722,10 @@ impl DocxServer {
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
                 if let Some(h) = &input.header {
-                    doc.set_header(h);
+                    doc.set_header_with_fields(h);
                 }
                 if let Some(f) = &input.footer {
-                    doc.set_footer(f);
+                    doc.set_footer_with_fields(f);
                 }
                 serde_json::json!({"set": true}).to_string()
             }
@@ -1740,7 +1838,7 @@ impl DocxServer {
     }
 
     #[tool(
-        description = "Export the document as PDF to a .pdf path inside the server's allowed directories. Replacing an existing file this server did not write needs overwrite: true."
+        description = "Export the document as PDF to a .pdf path inside the server's allowed directories. Replacing an existing file this document did not write needs overwrite: true; the result's replaced_existing says whether a file was replaced."
     )]
     pub async fn save_pdf(&self, Parameters(input): Parameters<SavePdfInput>) -> String {
         let target = match self
@@ -1751,7 +1849,12 @@ impl DocxServer {
             Err(e) => return error_json(e),
         };
         let mut store = self.store.lock().await;
-        if let Some(refusal) = Self::refuse_overwrite(&store, &target, input.overwrite) {
+        if store.get_mut(&input.document_handle).is_none() {
+            return unknown_handle(&input.document_handle);
+        }
+        if let Some(refusal) =
+            Self::refuse_overwrite(&store, &input.document_handle, &target, input.overwrite)
+        {
             return refusal;
         }
         let Some(doc) = store.get_mut(&input.document_handle) else {
@@ -1761,14 +1864,16 @@ impl DocxServer {
             Ok(bytes) => bytes,
             Err(e) => return error_json(e),
         };
+        let replaced = target.exists();
         if let Err(e) = policy::write_atomically(&target, &bytes) {
             return error_json(e);
         }
-        store.mark_own(target.clone());
+        store.record_write(&input.document_handle, target.clone());
         serde_json::json!({
             "saved": input.output_path,
             "path": target.display().to_string(),
             "bytes": bytes.len(),
+            "replaced_existing": replaced,
         })
         .to_string()
     }
@@ -2380,61 +2485,88 @@ impl DocxServer {
     }
 
     #[tool(
-        description = "Render a document page as a PNG image to a .png path inside the server's allowed directories. Returns the output file path. Replacing an existing file this server did not write needs overwrite: true."
+        description = "Render a document page as a PNG image. With output_path, writes a .png file inside the server's allowed directories and returns its path; without it, returns the image itself so it can be looked at. Replacing an existing file this document did not write needs overwrite: true; the result's replaced_existing says whether a file was replaced."
     )]
-    pub async fn render_page(&self, Parameters(input): Parameters<RenderPageInput>) -> String {
-        let target = match self
-            .policy
-            .resolve_output(&input.output_path, OutputKind::Png)
+    pub async fn render_page(
+        &self,
+        Parameters(input): Parameters<RenderPageInput>,
+    ) -> CallToolResult {
+        let text = |value: String| CallToolResult::success(vec![ContentBlock::text(value)]);
+        let target = match input
+            .output_path
+            .as_deref()
+            .map(|path| self.policy.resolve_output(path, OutputKind::Png))
         {
-            Ok(target) => target,
-            Err(e) => return error_json(e),
+            None => None,
+            Some(Ok(target)) => Some(target),
+            Some(Err(e)) => return text(error_json(e)),
         };
         let mut store = self.store.lock().await;
-        if let Some(refusal) = Self::refuse_overwrite(&store, &target, input.overwrite) {
-            return refusal;
+        if store.get_mut(&input.document_handle).is_none() {
+            return text(unknown_handle(&input.document_handle));
+        }
+        if let Some(refusal) = target.as_ref().and_then(|target| {
+            Self::refuse_overwrite(&store, &input.document_handle, target, input.overwrite)
+        }) {
+            return text(refusal);
         }
         let Some(doc) = store.get_mut(&input.document_handle) else {
-            return unknown_handle(&input.document_handle);
+            return text(unknown_handle(&input.document_handle));
         };
         let dpi = input.dpi.unwrap_or(150.0).clamp(1.0, 600.0);
         let png = match doc.render_page_to_png(input.page_index, dpi) {
             Ok(Some(png)) => png,
             Ok(None) => {
-                return serde_json::json!({
-                    "error": format!("the document has no page {}", input.page_index),
-                    "code": "PAGE_NOT_FOUND",
-                })
-                .to_string();
+                return text(
+                    serde_json::json!({
+                        "error": format!("the document has no page {}", input.page_index),
+                        "code": "PAGE_NOT_FOUND",
+                    })
+                    .to_string(),
+                );
             }
-            Err(e) => return error_json(e),
+            Err(e) => return text(error_json(e)),
         };
+        let Some(target) = target else {
+            use base64::Engine;
+            let summary = serde_json::json!({
+                "page_index": input.page_index,
+                "mime_type": "image/png",
+                "bytes": png.len(),
+            });
+            return CallToolResult::success(vec![
+                ContentBlock::text(summary.to_string()),
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&png),
+                    "image/png",
+                ),
+            ]);
+        };
+        let replaced = target.exists();
         if let Err(e) = policy::write_atomically(&target, &png) {
-            return error_json(e);
+            return text(error_json(e));
         }
-        store.mark_own(target.clone());
-        serde_json::json!({
-            "rendered": input.output_path,
-            "path": target.display().to_string(),
-            "bytes": png.len(),
-        })
-        .to_string()
+        store.record_write(&input.document_handle, target.clone());
+        text(
+            serde_json::json!({
+                "rendered": input.output_path,
+                "path": target.display().to_string(),
+                "bytes": png.len(),
+                "replaced_existing": replaced,
+            })
+            .to_string(),
+        )
     }
 
     #[tool(
-        description = "Get document outline (heading structure). Returns nested heading tree with levels and text."
+        description = "Get document outline (heading structure): a tree of headings, each with its level, text and children (the lower-level headings under it)."
     )]
     pub async fn document_outline(&self, Parameters(input): Parameters<HandleInput>) -> String {
         with_doc!(
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let outline = doc.document_outline();
-                let items: Vec<serde_json::Value> = outline
-                    .iter()
-                    .map(|node| serde_json::json!({"level": node.level, "text": node.text}))
-                    .collect();
-                serde_json::json!({"outline": items}).to_string()
+                serde_json::json!({"outline": outline_json(&doc.document_outline())}).to_string()
             }
         )
     }
@@ -2686,18 +2818,29 @@ impl DocxServer {
     }
 
     #[tool(
-        description = "Insert a cross-reference (REF field) to a bookmark by name in the given paragraph. Shows the bookmarked text and updates when fields refresh. Create the bookmark first with add_bookmark."
+        description = "Insert a cross-reference (REF field) to a bookmark by name at the end of the given paragraph. It shows the bookmarked paragraph's text (returned as shows) and updates when Word refreshes fields. Create the bookmark first with add_bookmark."
     )]
     pub async fn cross_reference(&self, Parameters(input): Parameters<CrossRefInput>) -> String {
         with_doc!(
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                match doc.paragraph_mut(input.paragraph_index) {
-                    Some(mut para) => {
-                        para.cross_reference(&input.bookmark_name);
-                        serde_json::json!({"added": true}).to_string()
+                let found = doc.bookmarked_text(&input.bookmark_name).is_some();
+                match doc.cross_reference(input.paragraph_index, &input.bookmark_name) {
+                    Some(shows) if found => {
+                        serde_json::json!({"added": true, "shows": shows}).to_string()
                     }
+                    Some(shows) => serde_json::json!({
+                        "added": true,
+                        "shows": shows,
+                        "warning": format!(
+                            "no body paragraph holds a bookmark named '{}'; the reference shows \
+                             the name until Word updates fields, and Word shows an error if the \
+                             bookmark does not exist",
+                            input.bookmark_name
+                        ),
+                    })
+                    .to_string(),
                     None => serde_json::json!({"error": "INDEX_OUT_OF_BOUNDS"}).to_string(),
                 }
             }
@@ -2712,6 +2855,13 @@ impl DocxServer {
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
+                if doc.comment_ids().contains(&input.id) {
+                    return error_json(format!(
+                        "comment id {} is already used; ids in use: {:?}",
+                        input.id,
+                        doc.comment_ids()
+                    ));
+                }
                 doc.add_comment(input.id, &input.author, &input.text);
                 serde_json::json!({"added": true, "comment_id": input.id}).to_string()
             }
@@ -2719,7 +2869,7 @@ impl DocxServer {
     }
 
     #[tool(
-        description = "Mark text in a paragraph as commented. First call add_comment to create the comment, then use this to mark the range."
+        description = "Mark existing text in a paragraph as the range a comment applies to; the paragraph's text does not change. First call add_comment to create the comment, then pass its id and text that occurs in the paragraph."
     )]
     pub async fn add_comment_range(
         &self,
@@ -2729,21 +2879,27 @@ impl DocxServer {
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
-                let ok = match doc.paragraph_mut(input.paragraph_index) {
-                    Some(mut para) => {
-                        para.comment_start(input.comment_id);
-                        para.add_run(&input.commented_text);
-                        para.comment_end(input.comment_id);
-                        true
-                    }
-                    None => false,
-                };
-                if ok {
-                    doc.set_comment_anchor(input.comment_id, input.paragraph_index);
-                    serde_json::json!({"added": true}).to_string()
-                } else {
-                    serde_json::json!({"error": "INDEX_OUT_OF_BOUNDS"}).to_string()
+                if !doc.comment_ids().contains(&input.comment_id) {
+                    return error_json(format!(
+                        "no comment has id {}; call add_comment first",
+                        input.comment_id
+                    ));
                 }
+                let marked = match doc.paragraph_mut(input.paragraph_index) {
+                    Some(mut para) => para.comment_text(input.comment_id, &input.commented_text),
+                    None => {
+                        return serde_json::json!({"error": "INDEX_OUT_OF_BOUNDS"}).to_string();
+                    }
+                };
+                if !marked {
+                    return error_json(format!(
+                        "'{}' does not occur in paragraph {}; pass text the paragraph contains \
+                         (read_paragraph shows it)",
+                        input.commented_text, input.paragraph_index
+                    ));
+                }
+                doc.set_comment_anchor(input.comment_id, input.paragraph_index);
+                serde_json::json!({"added": true}).to_string()
             }
         )
     }
@@ -2759,6 +2915,16 @@ impl DocxServer {
             self.store,
             input.document_handle,
             |doc: &mut zavora_docx::Document| {
+                let ids = doc.comment_ids();
+                if ids.contains(&input.id) {
+                    return error_json(format!(
+                        "comment id {} is already used; ids in use: {ids:?}",
+                        input.id
+                    ));
+                }
+                if !ids.contains(&input.parent_id) {
+                    return error_json(format!("no comment has id {}", input.parent_id));
+                }
                 doc.add_comment_reply(input.id, input.parent_id, &input.author, &input.text);
                 serde_json::json!({"added": true, "comment_id": input.id}).to_string()
             }

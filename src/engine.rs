@@ -12,9 +12,10 @@ pub struct Store {
     docs: HashMap<String, Document>,
     /// The file each document was opened from or last saved to.
     sources: HashMap<String, PathBuf>,
-    /// Files this server opened or wrote. Writing over one of them needs no
-    /// `overwrite` flag; writing over any other existing file does.
-    own_files: HashSet<PathBuf>,
+    /// The files each handle opened or wrote. A handle may write over one of its own files
+    /// without the `overwrite` flag; any other existing file needs it, including one another
+    /// handle wrote.
+    owned: HashMap<String, HashSet<PathBuf>>,
 }
 
 impl Store {
@@ -22,18 +23,25 @@ impl Store {
         Self {
             docs: HashMap::new(),
             sources: HashMap::new(),
-            own_files: HashSet::new(),
+            owned: HashMap::new(),
         }
     }
 
-    /// Record that this server opened or wrote `path`.
-    pub fn mark_own(&mut self, path: PathBuf) {
-        self.own_files.insert(path);
+    /// Record that `handle` opened or wrote `path`.
+    pub fn record_write(&mut self, handle: &str, path: PathBuf) {
+        if self.docs.contains_key(handle) {
+            self.owned
+                .entry(handle.to_string())
+                .or_default()
+                .insert(path);
+        }
     }
 
-    /// Whether this server opened or wrote `path`.
-    pub fn is_own(&self, path: &Path) -> bool {
-        self.own_files.contains(path)
+    /// Whether `handle` opened or wrote `path`, and so may replace it without `overwrite`.
+    pub fn owns(&self, handle: &str, path: &Path) -> bool {
+        self.owned
+            .get(handle)
+            .is_some_and(|paths| paths.contains(path))
     }
 
     pub fn insert(&mut self, doc: Document) -> String {
@@ -48,6 +56,7 @@ impl Store {
 
     pub fn remove(&mut self, handle: &str) -> bool {
         self.sources.remove(handle);
+        self.owned.remove(handle);
         self.docs.remove(handle).is_some()
     }
 
